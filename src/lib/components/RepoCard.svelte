@@ -31,8 +31,8 @@
       case 'Clean': return { text: '同期済み', class: 'badge-clean' };
       case 'Modified': return { text: '要バックアップ', class: 'badge-backup-needed' };
       case 'Untracked': return { text: '要バックアップ', class: 'badge-backup-needed' };
-      case 'RemoteOnly': return { text: 'GitHubのみ', class: 'badge-remote' };
-      case 'LocalOnly': return { text: 'ローカルのみ', class: 'badge-clean' };
+      case 'RemoteOnly': return { text: '同期済み', class: 'badge-clean' };
+      case 'LocalOnly': return { text: '同期済み', class: 'badge-clean' };
       case 'BackupNeeded': return { text: '要バックアップ', class: 'badge-backup-needed' };
       case 'UpToDate': return { text: '同期済み', class: 'badge-clean' };
       case 'Offline': return { text: 'ドライブ非接続', class: 'badge-untracked' };

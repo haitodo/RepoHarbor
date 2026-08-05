@@ -40,7 +40,7 @@
       case 'modified': return !!(repo.localGitStatus && repo.localGitStatus !== 'Clean');
       case 'remote': return repo.source === 'GitHub';
       case 'local': return repo.source === 'Local';
-      case 'uptodate': return repo.status === 'UpToDate' || repo.status === 'Clean';
+      case 'uptodate': return !repo.needsBackup && repo.status !== 'Offline';
       default: return true;
     }
   });

@@ -30,8 +30,8 @@
       case 'Clean': return { text: '同期済み', class: 'badge-clean' };
       case 'Modified': return { text: '要バックアップ', class: 'badge-backup-needed' };
       case 'Untracked': return { text: '要バックアップ', class: 'badge-backup-needed' };
-      case 'RemoteOnly': return { text: 'GitHubのみ', class: 'badge-remote' };
-      case 'LocalOnly': return { text: 'ローカルのみ', class: 'badge-clean' };
+      case 'RemoteOnly': return { text: '同期済み', class: 'badge-clean' };
+      case 'LocalOnly': return { text: '同期済み', class: 'badge-clean' };
       case 'BackupNeeded': return { text: '要バックアップ', class: 'badge-backup-needed' };
       case 'UpToDate': return { text: '同期済み', class: 'badge-clean' };
       case 'Offline': return { text: 'ドライブ非接続', class: 'badge-untracked' };
@@ -156,6 +156,10 @@
 </tr>
 
 <style>
+  .repo-row {
+    white-space: nowrap;
+  }
+
   .repo-row.needs-backup {
     background: rgba(168, 85, 247, 0.04);
   }
@@ -164,16 +168,19 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    white-space: nowrap;
   }
 
   .repo-name {
     font-weight: 600;
     color: var(--text-main);
+    white-space: nowrap;
   }
 
   .repo-owner {
     color: var(--text-dim);
     font-size: 0.72rem;
+    white-space: nowrap;
   }
 
   .icons {
@@ -181,6 +188,7 @@
     gap: 3px;
     color: var(--text-dim);
     margin-left: 2px;
+    white-space: nowrap;
   }
 
   .source-pill {
@@ -193,15 +201,17 @@
     border: 1px solid var(--border-color);
     padding: 1px 5px;
     border-radius: var(--radius-sm);
+    white-space: nowrap;
   }
 
   .path-text {
     color: #38bdf8;
-    max-width: 280px;
+    max-width: 480px;
     display: inline-block;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    vertical-align: middle;
   }
 
   .text-dim {
@@ -213,6 +223,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    white-space: nowrap;
   }
 
   .date-text {
@@ -228,6 +239,8 @@
     align-items: center;
     gap: 4px;
     justify-content: flex-end;
+    white-space: nowrap;
+    flex-wrap: nowrap;
   }
 
   .repo-row.processing {

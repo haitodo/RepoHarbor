@@ -320,9 +320,9 @@
 
 <style>
   .app-layout {
-    max-width: 1400px;
+    max-width: 1820px;
     margin: 0 auto;
-    padding: 12px 16px;
+    padding: 12px 20px;
     min-height: 100vh;
     display: flex;
     flex-direction: column;

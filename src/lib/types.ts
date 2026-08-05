@@ -41,7 +41,8 @@ export type RepoSyncStatus =
     | 'RemoteOnly'
     | 'LocalOnly'
     | 'BackupNeeded'
-    | 'UpToDate';
+    | 'UpToDate'
+    | 'Offline';
 
 export type SourceType = 'Local' | 'GitHub' | 'Both';
 
