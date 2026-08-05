@@ -1,0 +1,250 @@
+<script lang="ts">
+  import { 
+    FolderSearch, 
+    ArchiveRestore, 
+    Settings, 
+    FileText, 
+    Search,
+    RefreshCw,
+    Terminal
+  } from 'lucide-svelte';
+  import type { MatchedRepo } from '$lib/types';
+
+  export let repos: MatchedRepo[] = [];
+  export let searchQuery: string = '';
+  export let isScanning: boolean = false;
+  export let isBackingUp: boolean = false;
+  
+  export let onScanLocal: () => void;
+  export let onFetchGithub: () => void;
+  export let onBackupAll: () => void;
+  export let onOpenSettings: () => void;
+  export let onOpenLogs: () => void;
+
+  $: totalCount = repos.length;
+  $: backupNeededCount = repos.filter(r => r.needsBackup).length;
+  $: modifiedCount = repos.filter(r => r.status === 'Modified' || r.status === 'Untracked').length;
+  $: remoteOnlyCount = repos.filter(r => r.source === 'GitHub').length;
+</script>
+
+<header class="header geek-panel">
+  <div class="brand">
+    <div class="logo-badge">
+      <Terminal size={16} class="accent-icon" />
+    </div>
+    <div class="brand-text">
+      <div class="title-row">
+        <h1>repo-harbor</h1>
+        <span class="version-tag">v1.0.0</span>
+      </div>
+      <span class="subtitle">Gitミラー & ローカルバックアップ管理</span>
+    </div>
+  </div>
+
+  <div class="search-container">
+    <Search size={13} class="search-icon" />
+    <input 
+      type="text" 
+      placeholder="リポジトリを検索 (名前, パス)..." 
+      bind:value={searchQuery}
+    />
+  </div>
+
+  <div class="stats-summary">
+    <div class="stat-pill" title="総リポジトリ数">
+      <span class="stat-label">全件</span>
+      <span class="stat-val">{totalCount}</span>
+    </div>
+    <div class="stat-pill needed" title="要バックアップ">
+      <span class="stat-label">要バックアップ</span>
+      <span class="stat-val">{backupNeededCount}</span>
+    </div>
+    <div class="stat-pill modified" title="未コミット変更有">
+      <span class="stat-label">未コミット</span>
+      <span class="stat-val">{modifiedCount}</span>
+    </div>
+    <div class="stat-pill remote" title="GitHubのみ">
+      <span class="stat-label">GitHubのみ</span>
+      <span class="stat-val">{remoteOnlyCount}</span>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button class="btn btn-secondary" on:click={onScanLocal} disabled={isScanning || isBackingUp}>
+      {#if isScanning}
+        <RefreshCw size={13} class="spin" />
+      {:else}
+        <FolderSearch size={13} />
+      {/if}
+      <span>ローカルスキャン</span>
+    </button>
+
+    <button class="btn btn-secondary" on:click={onFetchGithub} disabled={isScanning || isBackingUp}>
+      <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>
+      <span>GitHub取得</span>
+    </button>
+
+    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || backupNeededCount === 0}>
+      {#if isBackingUp}
+        <RefreshCw size={13} class="spin" />
+        <span>バックアップ中...</span>
+      {:else}
+        <ArchiveRestore size={13} />
+        <span>一括バックアップ ({backupNeededCount})</span>
+      {/if}
+    </button>
+
+    <button class="btn-icon" on:click={onOpenLogs} title="実行ログを参照">
+      <FileText size={15} />
+    </button>
+
+    <button class="btn-icon" on:click={onOpenSettings} title="設定を開く">
+      <Settings size={15} />
+    </button>
+  </div>
+</header>
+
+<style>
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    gap: 12px;
+    background: var(--bg-surface);
+    flex-wrap: wrap;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .logo-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-color);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  :global(.accent-icon) {
+    color: var(--accent-cyan);
+  }
+
+  .brand-text {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .brand-text h1 {
+    font-family: var(--font-mono);
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: var(--text-main);
+    letter-spacing: -0.02em;
+  }
+
+  .version-tag {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    padding: 1px 4px;
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-color);
+    border-radius: 3px;
+    color: var(--text-muted);
+  }
+
+  .subtitle {
+    font-size: 0.68rem;
+    color: var(--text-dim);
+  }
+
+  .search-container {
+    position: relative;
+    flex: 1;
+    max-width: 260px;
+    min-width: 180px;
+  }
+
+  :global(.search-icon) {
+    position: absolute;
+    left: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-dim);
+  }
+
+  .search-container input {
+    width: 100%;
+    padding: 5px 8px 5px 26px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    color: var(--text-main);
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    outline: none;
+  }
+
+  .search-container input:focus {
+    border-color: var(--accent-blue);
+  }
+
+  .stats-summary {
+    display: flex;
+    gap: 5px;
+  }
+
+  .stat-pill {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-color);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+  }
+
+  .stat-label {
+    color: var(--text-dim);
+  }
+
+  .stat-val {
+    font-weight: 700;
+    color: var(--text-main);
+  }
+
+  .needed .stat-val { color: var(--accent-purple); }
+  .modified .stat-val { color: var(--accent-amber); }
+  .remote .stat-val { color: var(--accent-blue); }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  :global(.spin) {
+    animation: spin 1s linear infinite;
+  }
+
+  @keyframes spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+</style>
+

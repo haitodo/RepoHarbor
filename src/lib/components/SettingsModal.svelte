@@ -1,0 +1,548 @@
+<script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
+  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Terminal, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info } from 'lucide-svelte';
+  import type { AppConfig } from '$lib/types';
+
+  export let config: AppConfig;
+  export let isOpen: boolean = false;
+  export let onClose: () => void;
+  export let onSave: (newConfig: AppConfig) => void;
+
+  let localConfig: AppConfig = JSON.parse(JSON.stringify(config));
+  let newPathInput: string = '';
+  let newPatternInput: string = '';
+  let showTokenGuide: boolean = false;
+
+  async function openGitHubTokenPage() {
+    try {
+      await openUrl('https://github.com/settings/tokens/new?description=RepoHarbor&scopes=repo');
+    } catch (e) {
+      console.error('URLオープン失敗:', e);
+      window.open('https://github.com/settings/tokens/new?description=RepoHarbor&scopes=repo', '_blank');
+    }
+  }
+
+  $: if (isOpen) {
+    localConfig = JSON.parse(JSON.stringify(config));
+  }
+
+  function addScanPath() {
+    if (newPathInput.trim() && !localConfig.scanPaths.includes(newPathInput.trim())) {
+      localConfig.scanPaths = [...localConfig.scanPaths, newPathInput.trim()];
+      newPathInput = '';
+    }
+  }
+
+  async function browseAndAddScanPath() {
+    try {
+      const selected = await invoke<string | null>('select_folder', { defaultPath: newPathInput || null });
+      if (selected && !localConfig.scanPaths.includes(selected)) {
+        localConfig.scanPaths = [...localConfig.scanPaths, selected];
+      }
+    } catch (e) {
+      console.error('Folder selection failed:', e);
+    }
+  }
+
+  async function browseBackupDestination() {
+    try {
+      const selected = await invoke<string | null>('select_folder', { defaultPath: localConfig.backupDestination || null });
+      if (selected) {
+        localConfig.backupDestination = selected;
+      }
+    } catch (e) {
+      console.error('Folder selection failed:', e);
+    }
+  }
+
+  function removeScanPath(index: number) {
+    localConfig.scanPaths = localConfig.scanPaths.filter((_, i) => i !== index);
+  }
+
+  function addExcludePattern() {
+    if (newPatternInput.trim() && !localConfig.customExcludePatterns.includes(newPatternInput.trim())) {
+      localConfig.customExcludePatterns = [...localConfig.customExcludePatterns, newPatternInput.trim()];
+      newPatternInput = '';
+    }
+  }
+
+  function removeExcludePattern(index: number) {
+    localConfig.customExcludePatterns = localConfig.customExcludePatterns.filter((_, i) => i !== index);
+  }
+
+  function handleSave() {
+    onSave(localConfig);
+    onClose();
+  }
+</script>
+
+{#if isOpen}
+  <div class="modal-overlay" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
+    <div class="modal-card geek-panel">
+      <div class="modal-header">
+        <div class="header-title">
+          <Terminal size={16} class="accent-icon" />
+          <h2>~$ repo-harbor --設定</h2>
+        </div>
+        <button class="btn-icon" on:click={onClose} title="閉じる">
+          <X size={16} />
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- 探査パス一覧 -->
+        <div class="section">
+          <div class="section-title">
+            <Folder size={13} class="sec-icon" />
+            <h3>ローカルスキャン対象パス</h3>
+          </div>
+          <p class="section-desc">Gitリポジトリを再帰的に検索するルートルートフォルダの一覧です。</p>
+          
+          <div class="path-list">
+            {#each localConfig.scanPaths as path, index}
+              <div class="list-item">
+                <span class="path-val">{path}</span>
+                <button class="btn-icon danger" on:click={() => removeScanPath(index)} title="削除">
+                  <Trash2 size={12} />
+                </button>
+              </div>
+            {/each}
+          </div>
+
+          <div class="input-add-group">
+            <input 
+              type="text" 
+              placeholder="D:\Projects" 
+              bind:value={newPathInput}
+              on:keydown={(e) => e.key === 'Enter' && addScanPath()}
+            />
+            <button class="btn btn-secondary" on:click={browseAndAddScanPath} title="ダイアログでフォルダを選択">
+              <FolderOpen size={13} /> 参照...
+            </button>
+            <button class="btn btn-secondary" on:click={addScanPath}>
+              <Plus size={13} /> 追加
+            </button>
+          </div>
+        </div>
+
+        <!-- バックアップ保存先 -->
+        <div class="section">
+          <div class="section-title">
+            <FolderOpen size={13} class="sec-icon" />
+            <h3>バックアップ保存先ルート</h3>
+          </div>
+          <p class="section-desc">ミラー・リポジトリバックアップの保存先フォルダを指定します。</p>
+          <div class="input-add-group">
+            <input 
+              type="text" 
+              class="input-full" 
+              placeholder="E:\Backup\GitRepos" 
+              bind:value={localConfig.backupDestination}
+            />
+            <button class="btn btn-secondary" on:click={browseBackupDestination} title="ダイアログで保存先を選択">
+              <FolderOpen size={13} /> 参照...
+            </button>
+          </div>
+        </div>
+
+        <!-- GitHub API Token -->
+        <div class="section">
+          <div class="section-title">
+            <Key size={13} class="sec-icon" />
+            <h3>GITHUB アクセストークン</h3>
+          </div>
+          <p class="section-desc">Privateリポジトリ取得やgh CLI無し環境用のPersonal Access Token (PAT)</p>
+          <div class="input-with-icon">
+            <input 
+              type="password" 
+              placeholder="ghp_xxxxxxxxxxxxxxxxxxxx" 
+              bind:value={localConfig.githubToken}
+            />
+          </div>
+
+          <div class="token-guide-actions">
+            <button type="button" class="btn btn-secondary btn-sm" on:click={() => showTokenGuide = !showTokenGuide}>
+              <HelpCircle size={12} /> {showTokenGuide ? '手順ガイドを閉じる' : '取得手順ガイドを見る'}
+              {#if showTokenGuide}
+                <ChevronUp size={12} />
+              {:else}
+                <ChevronDown size={12} />
+              {/if}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm btn-github" on:click={openGitHubTokenPage} title="GitHubのトークン生成ページを開きます">
+              <ExternalLink size={12} /> GitHubで生成画面を開く
+            </button>
+          </div>
+
+          {#if showTokenGuide}
+            <div class="token-guide-box geek-panel">
+              <div class="guide-header">
+                <Info size={13} class="info-icon" />
+                <h4>GitHub Personal Access Token (PAT) の取得手順</h4>
+              </div>
+              <ol class="guide-steps">
+                <li>
+                  <span class="step-num">1</span>
+                  <span>GitHubにログインした状態で上の <strong>[GitHubで生成画面を開く]</strong> ボタンをクリック（またはGitHub画面の <code>[Settings] &gt; [Developer settings] &gt; [Personal access tokens] &gt; [Tokens (classic)]</code> を開く）。</span>
+                </li>
+                <li>
+                  <span class="step-num">2</span>
+                  <span>Note に <code>RepoHarbor</code> などの用途名を入力し、有効期限（Expiration）を設定します。</span>
+                </li>
+                <li>
+                  <span class="step-num">3</span>
+                  <span><strong>権限スコープ (Select scopes) の指定:</strong>
+                    <ul>
+                      <li>Privateリポジトリを取得・バックアップする場合: <code>repo</code> にチェック。</li>
+                      <li>Publicリポジトリのみ取得する場合: チェックなしで可（または <code>read:user</code>）。</li>
+                    </ul>
+                  </span>
+                </li>
+                <li>
+                  <span class="step-num">4</span>
+                  <span>ページ最下部の <strong>[Generate token]</strong> をクリックします。</span>
+                </li>
+                <li>
+                  <span class="step-num">5</span>
+                  <span>生成されたトークン文字列 (<code>ghp_...</code>) をコピーし、上の入力欄に貼り付けて <strong>[設定を保存]</strong> を押します。</span>
+                </li>
+              </ol>
+            </div>
+          {/if}
+        </div>
+
+        <!-- 除外トグル設定 -->
+        <div class="section">
+          <div class="section-title">
+            <Filter size={13} class="sec-icon" />
+            <h3>取得フィルター</h3>
+          </div>
+          <div class="checkbox-group">
+            <label class="checkbox-label">
+              <input type="checkbox" bind:checked={localConfig.excludeForks} />
+              <span>Forkリポジトリを除外 [exclude_forks]</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" bind:checked={localConfig.excludeArchived} />
+              <span>アーカイブ済みリポジトリを除外 [exclude_archived]</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- カスタム除外 Glob パターン -->
+        <div class="section">
+          <div class="section-title">
+            <Code size={13} class="sec-icon" />
+            <h3>除外パターン (GLOB)</h3>
+          </div>
+          <p class="section-desc">バックアップ時にコピーを除外するワイルドカードパターン</p>
+          
+          <div class="patterns-grid">
+            {#each localConfig.customExcludePatterns as pattern, index}
+              <div class="pattern-chip">
+                <span>{pattern}</span>
+                <button class="btn-chip-remove" on:click={() => removeExcludePattern(index)}>
+                  <X size={11} />
+                </button>
+              </div>
+            {/each}
+          </div>
+
+          <div class="input-add-group">
+            <input 
+              type="text" 
+              placeholder="例: *.tmp, logs/**, node_modules/**" 
+              bind:value={newPatternInput}
+              on:keydown={(e) => e.key === 'Enter' && addExcludePattern()}
+            />
+            <button class="btn btn-secondary" on:click={addExcludePattern}>
+              <Plus size={13} /> 追加
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="btn btn-secondary" on:click={onClose}>キャンセル</button>
+        <button class="btn btn-primary" on:click={handleSave}>
+          <Save size={13} /> 設定を保存
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .modal-card {
+    width: 100%;
+    max-width: 620px;
+    max-height: 85vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-color);
+    background: var(--bg-surface-elevated);
+  }
+
+  .header-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .header-title h2 {
+    font-family: var(--font-mono);
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--text-main);
+  }
+
+  :global(.accent-icon) {
+    color: var(--accent-cyan);
+  }
+
+  .modal-body {
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    background: var(--bg-surface);
+  }
+
+  .section-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 3px;
+  }
+
+  :global(.sec-icon) {
+    color: var(--accent-blue);
+  }
+
+  .section h3 {
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--text-main);
+  }
+
+  .section-desc {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+  }
+
+  .path-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 6px;
+  }
+
+  .list-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    font-size: 0.78rem;
+  }
+
+  .path-val {
+    font-family: var(--font-mono);
+    color: #38bdf8;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .danger:hover {
+    color: #ef4444;
+  }
+
+  .input-add-group {
+    display: flex;
+    gap: 5px;
+  }
+
+  .input-full {
+    flex: 1;
+  }
+
+  .input-add-group input {
+    flex: 1;
+  }
+
+  .input-with-icon input {
+    width: 100%;
+  }
+
+  .checkbox-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .checkbox-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    color: var(--text-main);
+    cursor: pointer;
+  }
+
+  .checkbox-label input[type="checkbox"] {
+    accent-color: #2563eb;
+  }
+
+  .patterns-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 6px;
+  }
+
+  .pattern-chip {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--accent-purple-bg);
+    border: 1px solid rgba(168, 85, 247, 0.3);
+    color: #d8b4fe;
+    padding: 2px 6px;
+    border-radius: var(--radius-sm);
+    font-size: 0.74rem;
+    font-family: var(--font-mono);
+  }
+
+  .btn-chip-remove {
+    background: transparent;
+    border: none;
+    color: var(--text-dim);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+  }
+
+  .btn-chip-remove:hover {
+    color: #ef4444;
+  }
+
+  .modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--border-color);
+    background: var(--bg-surface-elevated);
+  }
+
+  .token-guide-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .btn-sm {
+    padding: 4px 8px;
+    font-size: 0.73rem;
+  }
+
+  .btn-github {
+    color: #38bdf8;
+    border-color: rgba(56, 189, 248, 0.3);
+  }
+
+  .btn-github:hover {
+    background: rgba(56, 189, 248, 0.1);
+  }
+
+  .token-guide-box {
+    margin-top: 8px;
+    padding: 10px 12px;
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    font-size: 0.75rem;
+  }
+
+  .guide-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+    color: var(--accent-cyan);
+  }
+
+  .guide-header h4 {
+    font-size: 0.78rem;
+    font-weight: 600;
+    margin: 0;
+  }
+
+  .guide-steps {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .guide-steps li {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    line-height: 1.4;
+    color: var(--text-main);
+  }
+
+  .step-num {
+    background: #1e293b;
+    color: #38bdf8;
+    border: 1px solid #334155;
+    font-weight: 700;
+    font-family: var(--font-mono);
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.68rem;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .guide-steps ul {
+    margin: 4px 0 0 0;
+    padding-left: 16px;
+    color: var(--text-muted);
+  }
+
+  .guide-steps code {
+    font-family: var(--font-mono);
+    background: rgba(255, 255, 255, 0.07);
+    padding: 1px 4px;
+    border-radius: 3px;
+    color: #e2e8f0;
+    font-size: 0.72rem;
+  }
+</style>
+
