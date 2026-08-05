@@ -276,6 +276,31 @@ pub fn open_in_explorer(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err("無効なURL形式です。".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("ブラウザ起動失敗: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        tauri_plugin_opener::open_url(trimmed, None::<String>)
+            .map_err(|e| format!("ブラウザ起動失敗: {}", e))
+    }
+}
+
+
+#[tauri::command]
 pub fn read_recent_logs(backup_dest: String) -> Result<Vec<String>, String> {
     if backup_dest.trim().is_empty() {
         return Ok(Vec::new());

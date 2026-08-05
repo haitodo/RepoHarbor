@@ -118,6 +118,7 @@ pub fn inspect_git_repository(repo_path: &Path) -> Option<LocalRepo> {
     let status_raw = get_git_output(repo_path, &["status", "--porcelain"]).unwrap_or_default();
 
     let (git_status_summary, has_untracked, is_dirty) = parse_git_status(&status_raw);
+    let last_modified = get_repo_last_modified(repo_path, &status_raw);
 
     Some(LocalRepo {
         name: repo_name,
@@ -128,6 +129,60 @@ pub fn inspect_git_repository(repo_path: &Path) -> Option<LocalRepo> {
         git_status_summary,
         has_untracked,
         is_dirty,
+        last_modified,
+    })
+}
+
+/// リポジトリの変更ファイルまたは .git の最終更新日時を取得
+fn get_repo_last_modified(repo_path: &Path, status_raw: &str) -> Option<String> {
+    use chrono::{DateTime, Local};
+    use std::fs;
+    use std::time::SystemTime;
+
+    let mut max_mtime: Option<SystemTime> = None;
+
+    if !status_raw.trim().is_empty() {
+        for line in status_raw.lines() {
+            if line.len() < 3 {
+                continue;
+            }
+            let rel_path_part = line[3..].trim();
+            let actual_path = if let Some(pos) = rel_path_part.rfind("-> ") {
+                &rel_path_part[pos + 3..]
+            } else {
+                rel_path_part
+            };
+            let clean_path = actual_path.trim_matches('"');
+            let full_path = repo_path.join(clean_path);
+
+            if let Ok(meta) = fs::metadata(&full_path) {
+                if let Ok(mtime) = meta.modified() {
+                    max_mtime = Some(max_mtime.map_or(mtime, |prev| prev.max(mtime)));
+                }
+            }
+        }
+    }
+
+    if max_mtime.is_none() {
+        let git_index = repo_path.join(".git").join("index");
+        if let Ok(meta) = fs::metadata(&git_index) {
+            if let Ok(mtime) = meta.modified() {
+                max_mtime = Some(mtime);
+            }
+        }
+    }
+
+    if max_mtime.is_none() {
+        if let Ok(meta) = fs::metadata(repo_path) {
+            if let Ok(mtime) = meta.modified() {
+                max_mtime = Some(mtime);
+            }
+        }
+    }
+
+    max_mtime.map(|mtime| {
+        let dt: DateTime<Local> = mtime.into();
+        dt.to_rfc3339()
     })
 }
 
@@ -207,6 +262,7 @@ mod tests {
             git_status_summary: "Clean".to_string(),
             has_untracked: false,
             is_dirty: false,
+            last_modified: None,
         }];
 
         let result = scan_local_repositories_with_cache(&roots, &existing_cache);

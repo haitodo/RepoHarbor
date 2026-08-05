@@ -93,6 +93,7 @@ pub struct LocalRepo {
     pub git_status_summary: String, // "Clean", "Modified", "Untracked", etc.
     pub has_untracked: bool,
     pub is_dirty: bool,
+    pub last_modified: Option<String>,
 }
 
 /// 同期/バックアップ状態の列挙型
@@ -132,6 +133,7 @@ pub struct MatchedRepo {
     pub is_archived: bool,
     pub is_fork: bool,
     pub needs_backup: bool,
+    pub local_git_status: Option<String>,
 }
 
 /// `backup_state.json` に記録するリポジトリごとのバックアップ状態

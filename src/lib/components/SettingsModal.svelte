@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { openGithubUrl } from '$lib/utils';
   import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Terminal, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info } from 'lucide-svelte';
   import type { AppConfig } from '$lib/types';
 
@@ -15,12 +15,7 @@
   let showTokenGuide: boolean = false;
 
   async function openGitHubTokenPage() {
-    try {
-      await openUrl('https://github.com/settings/tokens/new?description=RepoHarbor&scopes=repo');
-    } catch (e) {
-      console.error('URLオープン失敗:', e);
-      window.open('https://github.com/settings/tokens/new?description=RepoHarbor&scopes=repo', '_blank');
-    }
+    await openGithubUrl('https://github.com/settings/tokens/new?description=RepoHarbor&scopes=repo');
   }
 
   $: if (isOpen) {

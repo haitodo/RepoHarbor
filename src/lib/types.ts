@@ -18,6 +18,7 @@ export interface LocalRepo {
     gitStatusSummary: string;
     hasUntracked: boolean;
     isDirty: boolean;
+    lastModified?: string;
 }
 
 export interface GitHubRepo {
@@ -58,6 +59,7 @@ export interface MatchedRepo {
     isArchived: boolean;
     isFork: boolean;
     needsBackup: boolean;
+    localGitStatus?: string;
 }
 
 export interface BackupResult {

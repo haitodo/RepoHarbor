@@ -37,7 +37,7 @@
     // タブフィルタ
     switch (activeTab) {
       case 'needed': return repo.needsBackup;
-      case 'modified': return repo.status === 'Modified' || repo.status === 'Untracked';
+      case 'modified': return !!(repo.localGitStatus && repo.localGitStatus !== 'Clean');
       case 'remote': return repo.source === 'GitHub';
       case 'local': return repo.source === 'Local';
       case 'uptodate': return repo.status === 'UpToDate' || repo.status === 'Clean';
@@ -48,7 +48,7 @@
   const tabs = [
     { id: 'all', label: 'すべて' },
     { id: 'needed', label: '要バックアップ' },
-    { id: 'modified', label: '未コミット' },
+    { id: 'modified', label: '未コミット/未追跡' },
     { id: 'remote', label: 'GitHubのみ' },
     { id: 'local', label: 'ローカルのみ' },
     { id: 'uptodate', label: '同期済み' }
@@ -114,7 +114,8 @@
       <table class="repo-table">
         <thead>
           <tr>
-            <th>ステータス</th>
+            <th>同期ステータス</th>
+            <th>Git状態</th>
             <th>リポジトリ</th>
             <th>ソース</th>
             <th>ローカルパス</th>

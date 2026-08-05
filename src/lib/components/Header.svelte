@@ -23,7 +23,7 @@
 
   $: totalCount = repos.length;
   $: backupNeededCount = repos.filter(r => r.needsBackup).length;
-  $: modifiedCount = repos.filter(r => r.status === 'Modified' || r.status === 'Untracked').length;
+  $: modifiedCount = repos.filter(r => r.localGitStatus && r.localGitStatus !== 'Clean').length;
   $: remoteOnlyCount = repos.filter(r => r.source === 'GitHub').length;
 </script>
 

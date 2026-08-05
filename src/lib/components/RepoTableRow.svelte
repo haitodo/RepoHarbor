@@ -12,7 +12,7 @@
     Play,
     RefreshCw
   } from 'lucide-svelte';
-  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { getGithubUrl, openGithubUrl } from '$lib/utils';
   import type { MatchedRepo } from '$lib/types';
 
   export let repo: MatchedRepo;
@@ -23,38 +23,13 @@
   export let activeStep: string | null = null;
 
   $: isCurrentProcessing = activeRepoName === repo.name;
+  $: githubUrl = getGithubUrl(repo);
 
-  async function openGithub() {
-    let targetUrl = repo.remoteUrl ? repo.remoteUrl.trim() : null;
-    if (!targetUrl && repo.owner && repo.name) {
-      targetUrl = `https://github.com/${repo.owner}/${repo.name}`;
-    }
-
-    if (targetUrl) {
-      let url = targetUrl.replace(/\.git$/, '');
-      if (url.startsWith('git@github.com:')) {
-        url = 'https://github.com/' + url.replace('git@github.com:', '');
-      } else if (url.startsWith('ssh://git@github.com/')) {
-        url = 'https://github.com/' + url.replace('ssh://git@github.com/', '');
-      } else if (url.startsWith('git://github.com/')) {
-        url = 'https://github.com/' + url.replace('git://github.com/', '');
-      } else if (!url.startsWith('http://') && !url.startsWith('https://')) {
-        url = 'https://' + url;
-      }
-      try {
-        await openUrl(url);
-      } catch (e) {
-        console.error('URLオープン失敗:', e);
-        window.open(url, '_blank');
-      }
-    }
-  }
-
-  function getStatusBadge(status: string) {
+  function getSyncBadge(status: string) {
     switch (status) {
-      case 'Clean': return { text: '変更なし', class: 'badge-clean' };
-      case 'Modified': return { text: '未コミット', class: 'badge-modified' };
-      case 'Untracked': return { text: '未追跡', class: 'badge-untracked' };
+      case 'Clean': return { text: '同期済み', class: 'badge-clean' };
+      case 'Modified': return { text: '要バックアップ', class: 'badge-backup-needed' };
+      case 'Untracked': return { text: '要バックアップ', class: 'badge-backup-needed' };
       case 'RemoteOnly': return { text: 'GitHubのみ', class: 'badge-remote' };
       case 'LocalOnly': return { text: 'ローカルのみ', class: 'badge-clean' };
       case 'BackupNeeded': return { text: '要バックアップ', class: 'badge-backup-needed' };
@@ -64,7 +39,20 @@
     }
   }
 
-  $: badge = getStatusBadge(repo.status);
+  function getGitBadge(gitStatus: string | undefined) {
+    if (!gitStatus) return null;
+    switch (gitStatus) {
+      case 'Clean': return { text: '変更なし', class: 'badge-git-clean' };
+      case 'Modified': return { text: '未コミット', class: 'badge-modified' };
+      case 'Untracked': return { text: '未追跡', class: 'badge-untracked' };
+      case 'Modified & Untracked': return { text: '未コミット・未追跡', class: 'badge-modified' };
+      case 'Offline': return { text: '非接続', class: 'badge-git-clean' };
+      default: return { text: gitStatus, class: 'badge-git-clean' };
+    }
+  }
+
+  $: syncBadge = getSyncBadge(repo.status);
+  $: gitBadge = getGitBadge(repo.localGitStatus);
 </script>
 
 <tr class="repo-row" class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing}>
@@ -75,7 +63,15 @@
         {activeStep || 'バックアップ中...'}
       </span>
     {:else}
-      <span class="badge {badge.class}">{badge.text}</span>
+      <span class="badge {syncBadge.class}">{syncBadge.text}</span>
+    {/if}
+  </td>
+
+  <td class="col-git-status">
+    {#if gitBadge && repo.localPath}
+      <span class="badge {gitBadge.class}">{gitBadge.text}</span>
+    {:else}
+      <span class="text-dim">-</span>
     {/if}
   </td>
 
@@ -139,8 +135,8 @@
         </button>
       {/if}
 
-      {#if repo.remoteUrl || (repo.owner && repo.name)}
-        <button class="btn btn-secondary btn-xs" on:click={openGithub} title="GitHubを開く">
+      {#if githubUrl}
+        <button class="btn btn-secondary btn-xs" on:click={() => githubUrl && openGithubUrl(githubUrl)} title="GitHubを開く">
           <ExternalLink size={11} />
           <span>GitHub</span>
         </button>

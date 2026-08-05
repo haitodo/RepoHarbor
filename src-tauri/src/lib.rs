@@ -24,6 +24,7 @@ pub fn run() {
             backup_single_repo,
             backup_batch,
             open_in_explorer,
+            open_external_url,
             read_recent_logs,
             select_folder
         ])

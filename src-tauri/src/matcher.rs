@@ -1,7 +1,76 @@
 use crate::models::{
-    BackupStateMap, GitHubRepo, LocalRepo, MatchedRepo, RepoSyncStatus, SourceType,
+    BackupStateEntry, BackupStateMap, GitHubRepo, LocalRepo, MatchedRepo, RepoSyncStatus,
+    SourceType,
 };
+use chrono::TimeZone;
 use std::collections::HashMap;
+
+/// `BackupStateMap` からリポジトリ情報を柔軟に検索 (owner/name 優先、大文字小文字無視)
+fn find_backup_entry<'a>(
+    backup_state: &'a BackupStateMap,
+    name: &str,
+    owner: Option<&str>,
+) -> Option<&'a BackupStateEntry> {
+    // 1. owner/name で完全一致 -> 大文字小文字無視
+    if let Some(owner_str) = owner {
+        let full_key = format!("{}/{}", owner_str, name);
+        if let Some(entry) = backup_state.get(&full_key) {
+            return Some(entry);
+        }
+        for (k, entry) in backup_state {
+            if k.eq_ignore_ascii_case(&full_key) {
+                return Some(entry);
+            }
+        }
+    }
+
+    // 2. name で完全一致
+    if let Some(entry) = backup_state.get(name) {
+        return Some(entry);
+    }
+
+    // 3. name で大文字小文字無視
+    for (k, entry) in backup_state {
+        if k.eq_ignore_ascii_case(name) {
+            return Some(entry);
+        }
+    }
+
+    None
+}
+
+/// 日時文字列を Unix timestamp (秒) に柔軟に変換
+fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
+    let s = date_str.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // 1. RFC3339 / ISO8601 (タイムゾーンオフセット指定あり)
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp());
+    }
+
+    // 2. タイムゾーンなし表記 (ローカル時刻としてパース)
+    let naive_formats = [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M:%S",
+    ];
+
+    for fmt in naive_formats {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            if let Some(dt) = chrono::Local.from_local_datetime(&naive).single() {
+                return Some(dt.timestamp());
+            }
+            return Some(naive.and_utc().timestamp());
+        }
+    }
+
+    None
+}
 
 /// リポジトリの照合とステータス判定
 pub fn match_repositories(
@@ -14,7 +83,8 @@ pub fn match_repositories(
     // 1. GitHub リポジトリの登録
     for gh in github_repos {
         let key = format!("{}/{}", gh.owner.to_lowercase(), gh.name.to_lowercase());
-        let last_backup = backup_state.get(&gh.name).and_then(|s| s.last_backup.clone());
+        let backup_entry = find_backup_entry(backup_state, &gh.name, Some(&gh.owner));
+        let last_backup = backup_entry.and_then(|s| s.last_backup.clone());
         let needs_backup = check_github_needs_backup(last_backup.as_deref(), &gh.updated_at);
         let status = if needs_backup {
             RepoSyncStatus::BackupNeeded
@@ -38,6 +108,7 @@ pub fn match_repositories(
                 is_archived: gh.is_archived,
                 is_fork: gh.is_fork,
                 needs_backup,
+                local_git_status: None,
             },
         );
     }
@@ -68,10 +139,13 @@ pub fn match_repositories(
             }
         }
 
-        let last_backup = backup_state
-            .get(&local.name)
-            .and_then(|s| s.last_backup.clone());
-        let last_sha = backup_state.get(&local.name).and_then(|s| s.head.clone());
+        let owner = normalized_remote
+            .as_ref()
+            .and_then(|owner_repo| owner_repo.split('/').next().map(|s| s.to_string()));
+
+        let backup_entry = find_backup_entry(backup_state, &local.name, owner.as_deref());
+        let last_backup = backup_entry.and_then(|s| s.last_backup.clone());
+        let last_sha = backup_entry.and_then(|s| s.head.clone());
 
         if let Some(key) = matched_key {
             // 両方に存在
@@ -85,18 +159,17 @@ pub fn match_repositories(
             entry.last_backup = last_backup;
 
             // ステータス判定
-            let needs_backup = local.is_dirty
-                || last_sha.as_deref() != local.head_sha.as_deref()
-                || entry.last_backup.is_none();
+            let needs_backup = check_local_needs_backup(
+                entry.last_backup.as_deref(),
+                last_sha.as_deref(),
+                local.head_sha.as_deref(),
+                local.is_dirty,
+                local.last_modified.as_deref(),
+            );
 
             entry.needs_backup = needs_backup;
-            entry.status = if local.is_dirty {
-                if local.has_untracked {
-                    RepoSyncStatus::Untracked
-                } else {
-                    RepoSyncStatus::Modified
-                }
-            } else if needs_backup {
+            entry.local_git_status = Some(local.git_status_summary.clone());
+            entry.status = if needs_backup {
                 RepoSyncStatus::BackupNeeded
             } else {
                 RepoSyncStatus::UpToDate
@@ -104,17 +177,15 @@ pub fn match_repositories(
         } else {
             // ローカルのみ存在
             let key = format!("local/{}", local.name.to_lowercase());
-            let needs_backup = local.is_dirty
-                || last_sha.as_deref() != local.head_sha.as_deref()
-                || last_backup.is_none();
+            let needs_backup = check_local_needs_backup(
+                last_backup.as_deref(),
+                last_sha.as_deref(),
+                local.head_sha.as_deref(),
+                local.is_dirty,
+                local.last_modified.as_deref(),
+            );
 
-            let status = if local.is_dirty {
-                if local.has_untracked {
-                    RepoSyncStatus::Untracked
-                } else {
-                    RepoSyncStatus::Modified
-                }
-            } else if needs_backup {
+            let status = if needs_backup {
                 RepoSyncStatus::BackupNeeded
             } else {
                 RepoSyncStatus::LocalOnly
@@ -125,7 +196,7 @@ pub fn match_repositories(
                 MatchedRepo {
                     id: key,
                     name: local.name.clone(),
-                    owner: None,
+                    owner,
                     local_path: Some(local.path.clone()),
                     remote_url: local.remote_url.clone(),
                     status,
@@ -136,6 +207,7 @@ pub fn match_repositories(
                     is_archived: false,
                     is_fork: false,
                     needs_backup,
+                    local_git_status: Some(local.git_status_summary.clone()),
                 },
             );
         }
@@ -170,6 +242,46 @@ pub fn parse_owner_repo_from_url(url: &str) -> Option<String> {
     None
 }
 
+/// ローカルリポジトリのバックアップ必要性を判定
+pub fn check_local_needs_backup(
+    last_backup: Option<&str>,
+    last_sha: Option<&str>,
+    local_head_sha: Option<&str>,
+    is_dirty: bool,
+    last_modified: Option<&str>,
+) -> bool {
+    let last_backup_str = match last_backup {
+        Some(s) => s,
+        None => return true, // バックアップ履歴がない場合は要バックアップ
+    };
+
+    // コミットSHAの比較 (新しいコミットがある場合)
+    if let (Some(l_sha), Some(h_sha)) = (last_sha, local_head_sha) {
+        if l_sha != h_sha {
+            return true;
+        }
+    } else if last_sha.is_none() && local_head_sha.is_some() {
+        return true;
+    }
+
+    // 未コミット・未追跡変更がある場合
+    if is_dirty {
+        if let Some(mod_str) = last_modified {
+            let mod_time = parse_date_to_timestamp(mod_str);
+            let backup_time = parse_date_to_timestamp(last_backup_str);
+
+            if let (Some(m_ts), Some(b_ts)) = (mod_time, backup_time) {
+                // ローカルファイルの最終更新日時がバックアップ日時より5秒以上新しい場合のみ要バックアップ
+                return m_ts > b_ts + 5;
+            }
+        }
+        // last_modified のパース失敗時、前回バックアップが存在すれば不要とする
+        return false;
+    }
+
+    false
+}
+
 /// GitHub リポジトリのバックアップ必要性を判定
 fn check_github_needs_backup(last_backup: Option<&str>, updated_at: &str) -> bool {
     let last_backup_str = match last_backup {
@@ -181,25 +293,12 @@ fn check_github_needs_backup(last_backup: Option<&str>, updated_at: &str) -> boo
         return false; // updated_at 情報がない場合はバックアップが存在すれば不要とみなす
     }
 
-    // updated_at のパース (ISO 8601 / RFC 3339)
-    let updated_time = chrono::DateTime::parse_from_rfc3339(updated_at)
-        .map(|dt| dt.timestamp())
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(updated_at, "%Y-%m-%dT%H:%M:%S")
-                .map(|dt| dt.and_utc().timestamp())
-        });
+    let updated_time = parse_date_to_timestamp(updated_at);
+    let backup_time = parse_date_to_timestamp(last_backup_str);
 
-    // last_backup のパース
-    let backup_time = chrono::DateTime::parse_from_rfc3339(last_backup_str)
-        .map(|dt| dt.timestamp())
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(last_backup_str, "%Y-%m-%dT%H:%M:%S")
-                .map(|dt| dt.and_utc().timestamp())
-        });
-
-    if let (Ok(u_ts), Ok(b_ts)) = (updated_time, backup_time) {
-        // GitHub側の最終更新日時がバックアップ日時より新しい場合のみ要バックアップ
-        u_ts > b_ts
+    if let (Some(u_ts), Some(b_ts)) = (updated_time, backup_time) {
+        // GitHub側の最終更新日時がバックアップ日時より60秒以上新しい場合のみ要バックアップ (時刻ズレ許容)
+        u_ts > b_ts + 60
     } else {
         // 日時パース失敗時は、バックアップが存在すれば不要とする
         false
@@ -228,38 +327,79 @@ mod tests {
             "2026-08-05T12:00:00Z" // 12:00 UTC = 21:00 JST (バックアップより後)
         ));
     }
+    #[test]
+    fn test_github_needs_backup_naive_datetime() {
+        // タイムゾーンなしのローカル表記 (22:42:27 JST = 13:42:27 UTC)
+        // updated_at が 13:30:00 UTC (= 22:30:00 JST, バックアップより前)
+        assert!(!check_github_needs_backup(
+            Some("2026-08-05T22:42:27"),
+            "2026-08-05T13:30:00Z"
+        ));
+    }
 
     #[test]
-    fn test_match_repositories_remote_only_with_backup() {
+    fn test_find_backup_entry_case_insensitive() {
+        let mut backup_state = BackupStateMap::new();
+        backup_state.insert(
+            "llmspace".to_string(),
+            BackupStateEntry {
+                head: None,
+                last_backup: Some("2026-08-05T22:42:27".to_string()),
+                source: "GitHub".to_string(),
+                bundle: Some("GitMirror/llmspace.git".to_string()),
+                repo_dir: None,
+            },
+        );
+
         let gh_repo = GitHubRepo {
-            name: "test-repo".to_string(),
+            name: "LLMSpace".to_string(),
             owner: "test-owner".to_string(),
-            clone_url: "https://github.com/test-owner/test-repo.git".to_string(),
-            ssh_url: "git@github.com:test-owner/test-repo.git".to_string(),
+            clone_url: "https://github.com/test-owner/LLMSpace.git".to_string(),
+            ssh_url: "git@github.com:test-owner/LLMSpace.git".to_string(),
             default_branch: "main".to_string(),
             is_private: false,
             is_archived: false,
             is_fork: false,
-            updated_at: "2026-08-05T00:00:00Z".to_string(),
+            updated_at: "2026-08-05T13:30:00Z".to_string(),
             visibility: "public".to_string(),
         };
-
-        let mut backup_state = BackupStateMap::new();
-        backup_state.insert(
-            "test-repo".to_string(),
-            BackupStateEntry {
-                head: None,
-                last_backup: Some("2026-08-05T12:00:00+09:00".to_string()),
-                source: "GitHub".to_string(),
-                bundle: Some("GitMirror/test-repo.git".to_string()),
-                repo_dir: None,
-            },
-        );
 
         let matched = match_repositories(&[gh_repo], &[], &backup_state);
         assert_eq!(matched.len(), 1);
         assert!(!matched[0].needs_backup);
         assert_eq!(matched[0].status, RepoSyncStatus::RemoteOnly);
+    }
+
+    #[test]
+    fn test_check_local_needs_backup_untracked_already_backed_up() {
+        // 未追跡ファイルがあるが、バックアップ日時より前の場合 -> バックアップ不要
+        let last_backup = Some("2026-08-05T23:30:00+09:00");
+        let head_sha = Some("abc1234");
+        let last_modified = Some("2026-08-05T23:20:00+09:00");
+
+        assert!(!check_local_needs_backup(
+            last_backup,
+            head_sha,
+            head_sha,
+            true, // is_dirty
+            last_modified
+        ));
+    }
+
+    #[test]
+    fn test_check_local_needs_backup_untracked_modified_after_backup() {
+        // バックアップ後に新しい未追跡ファイルが作成された場合 -> バックアップ必要
+        let last_backup = Some("2026-08-05T23:30:00+09:00");
+        let head_sha = Some("abc1234");
+        let last_modified = Some("2026-08-05T23:40:00+09:00");
+
+        assert!(check_local_needs_backup(
+            last_backup,
+            head_sha,
+            head_sha,
+            true, // is_dirty
+            last_modified
+        ));
     }
 }
 
