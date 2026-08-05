@@ -352,3 +352,13 @@ pub fn select_folder(default_path: Option<String>) -> Option<String> {
     let res = dialog.pick_folder();
     res.map(|path| path.to_string_lossy().to_string())
 }
+
+#[tauri::command]
+pub fn check_path_exists(path: String) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    Path::new(trimmed).exists()
+}
+

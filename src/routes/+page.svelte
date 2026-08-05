@@ -28,6 +28,7 @@
   let searchQuery: string = '';
   let isScanning: boolean = false;
   let isBackingUp: boolean = false;
+  let isDriveConnected: boolean = true;
   let isSettingsOpen: boolean = false;
   let isLogsOpen: boolean = false;
   let toastMessage: string | null = null;
@@ -44,12 +45,26 @@
     }, 4000);
   }
 
+  async function checkDriveConnected(): Promise<boolean> {
+    if (!config.backupDestination || !config.backupDestination.trim()) {
+      isDriveConnected = false;
+      return false;
+    }
+    try {
+      isDriveConnected = await invoke<boolean>('check_path_exists', { path: config.backupDestination });
+    } catch {
+      isDriveConnected = false;
+    }
+    return isDriveConnected;
+  }
+
   onMount(async () => {
     unlistenProgress = await listen<BackupProgressPayload>('backup-progress', (event) => {
       backupProgress = event.payload;
     });
 
     await loadSettings();
+    await checkDriveConnected();
     await loadLocalCache();
     if (localRepos.length === 0) {
       await handleScanLocal();
@@ -68,6 +83,7 @@
   async function loadSettings() {
     try {
       config = await invoke<AppConfig>('get_config');
+      await checkDriveConnected();
     } catch (e) {
       console.error('設定の読み込みに失敗:', e);
     }
@@ -90,6 +106,7 @@
       await invoke('save_app_config', { config: newConfig });
       config = newConfig;
       showToast('設定を保存しました。', 'success');
+      await checkDriveConnected();
       await rematch();
     } catch (e) {
       showToast(`設定保存エラー: ${e}`, 'error');
@@ -143,6 +160,7 @@
   }
 
   async function rematch() {
+    await checkDriveConnected();
     try {
       matchedRepos = await invoke<MatchedRepo[]>('match_all_repos', {
         githubRepos,
@@ -158,6 +176,12 @@
     if (!config.backupDestination) {
       showToast('設定画面でバックアップ保存先ルートディレクトリを指定してください。', 'error');
       isSettingsOpen = true;
+      return;
+    }
+
+    const driveOk = await checkDriveConnected();
+    if (!driveOk) {
+      showToast(`バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
       return;
     }
 
@@ -189,6 +213,7 @@
       await rematch();
     } catch (e) {
       showToast(`バックアップエラー: ${e}`, 'error');
+      backupProgress = null;
     } finally {
       isBackingUp = false;
     }
@@ -198,6 +223,12 @@
     if (!config.backupDestination) {
       showToast('設定画面でバックアップ保存先ルートディレクトリを指定してください。', 'error');
       isSettingsOpen = true;
+      return;
+    }
+
+    const driveOk = await checkDriveConnected();
+    if (!driveOk) {
+      showToast(`バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
       return;
     }
 
@@ -236,6 +267,7 @@
       await rematch();
     } catch (e) {
       showToast(`一括バックアップエラー: ${e}`, 'error');
+      backupProgress = null;
     } finally {
       isBackingUp = false;
     }
@@ -249,17 +281,17 @@
     }
   }
 
-  async function handleOpenLogs() {
-    isLogsOpen = true;
-    await refreshLogs();
-  }
-
   async function refreshLogs() {
     try {
       logs = await invoke<string[]>('read_recent_logs', { backupDest: config.backupDestination });
     } catch (e) {
       logs = [`ログ読み込みエラー: ${e}`];
     }
+  }
+
+  async function handleOpenLogs() {
+    isLogsOpen = true;
+    await refreshLogs();
   }
 </script>
 
@@ -269,6 +301,7 @@
     bind:searchQuery={searchQuery}
     {isScanning}
     {isBackingUp}
+    {isDriveConnected}
     onScanLocal={handleScanLocal}
     onFetchGithub={handleFetchGithub}
     onBackupAll={handleBackupAll}
@@ -292,6 +325,7 @@
       onBackupSingle={handleBackupSingle}
       onOpenExplorer={handleOpenExplorer}
       {isBackingUp}
+      {isDriveConnected}
       activeRepoName={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.currentRepo : null}
       activeStep={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.step : null}
     />

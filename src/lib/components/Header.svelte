@@ -14,6 +14,7 @@
   export let searchQuery: string = '';
   export let isScanning: boolean = false;
   export let isBackingUp: boolean = false;
+  export let isDriveConnected: boolean = true;
   
   export let onScanLocal: () => void;
   export let onFetchGithub: () => void;
@@ -84,7 +85,7 @@
       <span>GitHub取得</span>
     </button>
 
-    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || backupNeededCount === 0}>
+    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || backupNeededCount === 0 || !isDriveConnected} title={!isDriveConnected ? "保存先ドライブが未接続です" : "一括バックアップを実行"}>
       {#if isBackingUp}
         <RefreshCw size={13} class="spin" />
         <span>バックアップ中...</span>

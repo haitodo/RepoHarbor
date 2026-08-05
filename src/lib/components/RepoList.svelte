@@ -9,6 +9,7 @@
   export let onBackupSingle: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
   export let isBackingUp: boolean = false;
+  export let isDriveConnected: boolean = true;
   export let activeRepoName: string | null = null;
   export let activeStep: string | null = null;
 
@@ -131,6 +132,7 @@
               onBackup={onBackupSingle}
               onOpenExplorer={onOpenExplorer}
               {isBackingUp}
+              {isDriveConnected}
               {activeRepoName}
               {activeStep}
             />
@@ -146,6 +148,7 @@
           onBackup={onBackupSingle} 
           onOpenExplorer={onOpenExplorer}
           {isBackingUp}
+          {isDriveConnected}
           {activeRepoName}
           {activeStep}
           compact={viewMode === 'compact'}

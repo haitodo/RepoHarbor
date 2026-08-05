@@ -19,12 +19,14 @@
   export let onBackup: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
   export let isBackingUp: boolean = false;
+  export let isDriveConnected: boolean = true;
   export let activeRepoName: string | null = null;
   export let activeStep: string | null = null;
   export let compact: boolean = false;
 
   $: isCurrentProcessing = activeRepoName === repo.name;
   $: githubUrl = getGithubUrl(repo);
+
 
   function getSyncBadge(status: string) {
     switch (status) {
@@ -141,8 +143,8 @@
     <button 
       class="btn btn-sm {repo.needsBackup ? 'btn-accent' : 'btn-secondary'}"
       on:click={() => onBackup(repo)}
-      disabled={isBackingUp}
-      title={repo.needsBackup ? "バックアップを実行" : "最新状態（クリックで再バックアップ確認）"}
+      disabled={isBackingUp || !isDriveConnected}
+      title={!isDriveConnected ? "保存先ドライブが未接続です" : (repo.needsBackup ? "バックアップを実行" : "最新状態（クリックで再バックアップ確認）")}
     >
       <Play size={11} />
       <span>バックアップ</span>

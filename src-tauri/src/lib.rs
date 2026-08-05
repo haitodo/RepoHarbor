@@ -26,7 +26,8 @@ pub fn run() {
             open_in_explorer,
             open_external_url,
             read_recent_logs,
-            select_folder
+            select_folder,
+            check_path_exists
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
