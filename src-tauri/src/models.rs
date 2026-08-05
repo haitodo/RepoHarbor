@@ -154,8 +154,25 @@ pub type BackupStateMap = HashMap<String, BackupStateEntry>;
 pub struct BackupResult {
     pub repo_name: String,
     pub success: bool,
+    pub skipped: bool,
     pub message: String,
     pub source_files_copied: usize,
     pub bundle_created: bool,
     pub timestamp: String,
 }
+
+/// バックアップ進行状況通知用データ構造
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupProgressPayload {
+    pub current_repo: String,
+    pub current_index: usize,
+    pub total_repos: usize,
+    pub step: String,
+    pub is_finished: bool,
+    pub success_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
+}
+
+

@@ -1,4 +1,4 @@
-use crate::models::AppConfig;
+use crate::models::{AppConfig, LocalRepo};
 use std::fs;
 use std::path::PathBuf;
 
@@ -41,6 +41,46 @@ pub fn save_config(app_handle: &tauri::AppHandle, config: &AppConfig) -> Result<
 
     fs::write(&path, content)
         .map_err(|e| format!("設定ファイルの書き込みエラー ({}): {}", path.display(), e))?;
+
+    Ok(())
+}
+
+/// キャッシュファイルの保存場所を取得 (`local_cache.json`)
+pub fn get_cache_path(app_handle: &tauri::AppHandle) -> PathBuf {
+    use tauri::Manager;
+    if let Ok(dir) = app_handle.path().app_config_dir() {
+        let _ = fs::create_dir_all(&dir);
+        dir.join("local_cache.json")
+    } else {
+        PathBuf::from("local_cache.json")
+    }
+}
+
+/// キャッシュファイルを読み込み
+pub fn load_local_cache(app_handle: &tauri::AppHandle) -> Vec<LocalRepo> {
+    let path = get_cache_path(app_handle);
+    if path.exists() {
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(repos) = serde_json::from_str::<Vec<LocalRepo>>(&content) {
+                return repos;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// キャッシュファイルを物理保存
+pub fn save_local_cache(app_handle: &tauri::AppHandle, repos: &[LocalRepo]) -> Result<(), String> {
+    let path = get_cache_path(app_handle);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let content = serde_json::to_string_pretty(repos)
+        .map_err(|e| format!("キャッシュのシリアライズエラー: {}", e))?;
+
+    fs::write(&path, content)
+        .map_err(|e| format!("キャッシュファイルの書き込みエラー ({}): {}", path.display(), e))?;
 
     Ok(())
 }

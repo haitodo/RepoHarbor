@@ -9,6 +9,8 @@
   export let onBackupSingle: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
   export let isBackingUp: boolean = false;
+  export let activeRepoName: string | null = null;
+  export let activeStep: string | null = null;
 
   let activeTab: string = 'all';
   type ViewMode = 'grid' | 'compact' | 'table';
@@ -128,6 +130,8 @@
               onBackup={onBackupSingle}
               onOpenExplorer={onOpenExplorer}
               {isBackingUp}
+              {activeRepoName}
+              {activeStep}
             />
           {/each}
         </tbody>
@@ -141,6 +145,8 @@
           onBackup={onBackupSingle} 
           onOpenExplorer={onOpenExplorer}
           {isBackingUp}
+          {activeRepoName}
+          {activeStep}
           compact={viewMode === 'compact'}
         />
       {/each}

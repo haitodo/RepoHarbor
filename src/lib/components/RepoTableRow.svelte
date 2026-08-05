@@ -9,22 +9,44 @@
     GitBranch, 
     Clock, 
     ExternalLink,
-    Play
+    Play,
+    RefreshCw
   } from 'lucide-svelte';
+  import { openUrl } from '@tauri-apps/plugin-opener';
   import type { MatchedRepo } from '$lib/types';
 
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
   export let isBackingUp: boolean = false;
+  export let activeRepoName: string | null = null;
+  export let activeStep: string | null = null;
 
-  function openGithub() {
-    if (repo.remoteUrl) {
-      let url = repo.remoteUrl.trim().replace(/\.git$/, '');
+  $: isCurrentProcessing = activeRepoName === repo.name;
+
+  async function openGithub() {
+    let targetUrl = repo.remoteUrl ? repo.remoteUrl.trim() : null;
+    if (!targetUrl && repo.owner && repo.name) {
+      targetUrl = `https://github.com/${repo.owner}/${repo.name}`;
+    }
+
+    if (targetUrl) {
+      let url = targetUrl.replace(/\.git$/, '');
       if (url.startsWith('git@github.com:')) {
         url = 'https://github.com/' + url.replace('git@github.com:', '');
+      } else if (url.startsWith('ssh://git@github.com/')) {
+        url = 'https://github.com/' + url.replace('ssh://git@github.com/', '');
+      } else if (url.startsWith('git://github.com/')) {
+        url = 'https://github.com/' + url.replace('git://github.com/', '');
+      } else if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        url = 'https://' + url;
       }
-      window.open(url, '_blank');
+      try {
+        await openUrl(url);
+      } catch (e) {
+        console.error('URLオープン失敗:', e);
+        window.open(url, '_blank');
+      }
     }
   }
 
@@ -37,6 +59,7 @@
       case 'LocalOnly': return { text: 'ローカルのみ', class: 'badge-clean' };
       case 'BackupNeeded': return { text: '要バックアップ', class: 'badge-backup-needed' };
       case 'UpToDate': return { text: '同期済み', class: 'badge-clean' };
+      case 'Offline': return { text: 'ドライブ非接続', class: 'badge-untracked' };
       default: return { text: status, class: 'badge-clean' };
     }
   }
@@ -44,9 +67,16 @@
   $: badge = getStatusBadge(repo.status);
 </script>
 
-<tr class="repo-row" class:needs-backup={repo.needsBackup}>
+<tr class="repo-row" class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing}>
   <td class="col-status">
-    <span class="badge {badge.class}">{badge.text}</span>
+    {#if isCurrentProcessing}
+      <span class="badge badge-processing">
+        <RefreshCw size={10} class="spin" />
+        {activeStep || 'バックアップ中...'}
+      </span>
+    {:else}
+      <span class="badge {badge.class}">{badge.text}</span>
+    {/if}
   </td>
 
   <td class="col-name">
@@ -109,7 +139,7 @@
         </button>
       {/if}
 
-      {#if repo.remoteUrl}
+      {#if repo.remoteUrl || (repo.owner && repo.name)}
         <button class="btn btn-secondary btn-xs" on:click={openGithub} title="GitHubを開く">
           <ExternalLink size={11} />
           <span>GitHub</span>
@@ -120,7 +150,7 @@
         class="btn btn-xs {repo.needsBackup ? 'btn-accent' : 'btn-secondary'}"
         on:click={() => onBackup(repo)}
         disabled={isBackingUp}
-        title="バックアップ実行"
+        title={repo.needsBackup ? "バックアップ実行" : "最新状態（クリックで再バックアップ確認）"}
       >
         <Play size={11} />
         <span>バックアップ</span>
@@ -204,8 +234,13 @@
     justify-content: flex-end;
   }
 
+  .repo-row.processing {
+    background: rgba(56, 189, 248, 0.08);
+  }
+
   .btn-xs {
     padding: 2px 6px;
     font-size: 0.7rem;
   }
 </style>
+

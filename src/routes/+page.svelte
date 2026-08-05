@@ -1,11 +1,13 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import Header from '$lib/components/Header.svelte';
   import RepoList from '$lib/components/RepoList.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
   import LogViewerModal from '$lib/components/LogViewerModal.svelte';
-  import type { AppConfig, MatchedRepo, LocalRepo, GitHubRepo, BackupResult } from '$lib/types';
+  import BackupProgressBanner from '$lib/components/BackupProgressBanner.svelte';
+  import type { AppConfig, MatchedRepo, LocalRepo, GitHubRepo, BackupResult, BackupProgressPayload } from '$lib/types';
   import '../app.css';
 
   let config: AppConfig = {
@@ -31,6 +33,9 @@
   let toastMessage: string | null = null;
   let toastType: 'success' | 'error' | 'info' = 'info';
 
+  let backupProgress: BackupProgressPayload | null = null;
+  let unlistenProgress: UnlistenFn | null = null;
+
   function showToast(msg: string, type: 'success' | 'error' | 'info' = 'info') {
     toastMessage = msg;
     toastType = type;
@@ -40,10 +45,23 @@
   }
 
   onMount(async () => {
+    unlistenProgress = await listen<BackupProgressPayload>('backup-progress', (event) => {
+      backupProgress = event.payload;
+    });
+
     await loadSettings();
-    await handleScanLocal();
+    await loadLocalCache();
+    if (localRepos.length === 0) {
+      await handleScanLocal();
+    }
     if (config.githubToken) {
       await handleFetchGithub();
+    }
+  });
+
+  onDestroy(() => {
+    if (unlistenProgress) {
+      unlistenProgress();
     }
   });
 
@@ -52,6 +70,18 @@
       config = await invoke<AppConfig>('get_config');
     } catch (e) {
       console.error('設定の読み込みに失敗:', e);
+    }
+  }
+
+  async function loadLocalCache() {
+    try {
+      const cached = await invoke<LocalRepo[]>('get_local_cache');
+      if (cached && cached.length > 0) {
+        localRepos = cached;
+        await rematch();
+      }
+    } catch (e) {
+      console.error('キャッシュ読み込みエラー:', e);
     }
   }
 
@@ -81,7 +111,12 @@
     try {
       localRepos = await invoke<LocalRepo[]>('scan_local', { paths: config.scanPaths });
       await rematch();
-      showToast(`${localRepos.length} 件のローカルリポジトリを検出しました。`, 'info');
+      const offlineCount = localRepos.filter(r => r.gitStatusSummary === 'Offline').length;
+      if (offlineCount > 0) {
+        showToast(`${localRepos.length} 件を検出（非接続ドライブの ${offlineCount} 件のキャッシュを維持）。`, 'info');
+      } else {
+        showToast(`${localRepos.length} 件のローカルリポジトリを検出しました。`, 'info');
+      }
     } catch (e) {
       showToast(`ローカル探査エラー: ${e}`, 'error');
     } finally {
@@ -127,6 +162,16 @@
     }
 
     isBackingUp = true;
+    backupProgress = {
+      currentRepo: repo.name,
+      currentIndex: 1,
+      totalRepos: 1,
+      step: '開始準備中...',
+      isFinished: false,
+      successCount: 0,
+      failedCount: 0,
+      skippedCount: 0
+    };
     try {
       const res = await invoke<BackupResult>('backup_single_repo', {
         repo,
@@ -134,8 +179,10 @@
         customExcludes: config.customExcludePatterns
       });
 
-      if (res.success) {
-        showToast(`${repo.name} のバックアップが完了しました。`, 'success');
+      if (res.skipped) {
+        showToast(`${repo.name} は既に最新のためスキップしました。`, 'info');
+      } else if (res.success) {
+        showToast(`${repo.name} のバックアップが完了しました。${res.sourceFilesCopied > 0 ? `(${res.sourceFilesCopied}件更新)` : ''}`, 'success');
       } else {
         showToast(`${repo.name} バックアップ失敗: ${res.message}`, 'error');
       }
@@ -156,11 +203,21 @@
 
     const targetRepos = matchedRepos.filter(r => r.needsBackup);
     if (targetRepos.length === 0) {
-      showToast('バックアップが必要なリポジトリはありません。', 'info');
+      showToast('バックアップが必要なリポジトリはありません（全件最新）。', 'info');
       return;
     }
 
     isBackingUp = true;
+    backupProgress = {
+      currentRepo: targetRepos[0].name,
+      currentIndex: 1,
+      totalRepos: targetRepos.length,
+      step: '開始準備中...',
+      isFinished: false,
+      successCount: 0,
+      failedCount: 0,
+      skippedCount: 0
+    };
     try {
       const results = await invoke<BackupResult[]>('backup_batch', {
         repos: targetRepos,
@@ -168,8 +225,14 @@
         customExcludes: config.customExcludePatterns
       });
 
-      const successCount = results.filter(r => r.success).length;
-      showToast(`${results.length} 件中 ${successCount} 件のバックアップを完了しました。`, 'success');
+      const successCount = results.filter(r => r.success && !r.skipped).length;
+      const skippedCount = results.filter(r => r.skipped).length;
+      const failedCount = results.filter(r => !r.success).length;
+
+      let msg = `${results.length} 件中 ${successCount} 件バックアップ完了`;
+      if (skippedCount > 0) msg += ` (${skippedCount} 件スキップ)`;
+      if (failedCount > 0) msg += ` [${failedCount} 件失敗]`;
+      showToast(msg, failedCount > 0 ? 'error' : 'success');
       await rematch();
     } catch (e) {
       showToast(`一括バックアップエラー: ${e}`, 'error');
@@ -214,6 +277,13 @@
   />
 
   <div class="content-container">
+    {#if backupProgress}
+      <BackupProgressBanner 
+        progress={backupProgress} 
+        onClose={() => backupProgress = null} 
+      />
+    {/if}
+
     <RepoList 
       repos={matchedRepos}
       {searchQuery}
@@ -222,6 +292,8 @@
       onBackupSingle={handleBackupSingle}
       onOpenExplorer={handleOpenExplorer}
       {isBackingUp}
+      activeRepoName={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.currentRepo : null}
+      activeStep={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.step : null}
     />
   </div>
 

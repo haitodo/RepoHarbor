@@ -34,7 +34,7 @@
     </div>
     <div class="brand-text">
       <div class="title-row">
-        <h1>repo-harbor</h1>
+        <h1>RepoHarbor</h1>
         <span class="version-tag">v1.0.0</span>
       </div>
       <span class="subtitle">Gitミラー & ローカルバックアップ管理</span>

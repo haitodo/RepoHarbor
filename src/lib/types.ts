@@ -63,8 +63,21 @@ export interface MatchedRepo {
 export interface BackupResult {
     repoName: string;
     success: boolean;
+    skipped: boolean;
     message: string;
     sourceFilesCopied: number;
     bundleCreated: boolean;
     timestamp: string;
 }
+
+export interface BackupProgressPayload {
+    currentRepo: string;
+    currentIndex: number;
+    totalRepos: number;
+    step: string;
+    isFinished: boolean;
+    successCount: number;
+    failedCount: number;
+    skippedCount: number;
+}
+

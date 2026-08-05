@@ -9,23 +9,45 @@
     GitBranch, 
     Clock, 
     ExternalLink,
-    Play
+    Play,
+    RefreshCw
   } from 'lucide-svelte';
+  import { openUrl } from '@tauri-apps/plugin-opener';
   import type { MatchedRepo } from '$lib/types';
 
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
   export let isBackingUp: boolean = false;
+  export let activeRepoName: string | null = null;
+  export let activeStep: string | null = null;
   export let compact: boolean = false;
 
-  function openGithub() {
-    if (repo.remoteUrl) {
-      let url = repo.remoteUrl.trim().replace(/\.git$/, '');
+  $: isCurrentProcessing = activeRepoName === repo.name;
+
+  async function openGithub() {
+    let targetUrl = repo.remoteUrl ? repo.remoteUrl.trim() : null;
+    if (!targetUrl && repo.owner && repo.name) {
+      targetUrl = `https://github.com/${repo.owner}/${repo.name}`;
+    }
+
+    if (targetUrl) {
+      let url = targetUrl.replace(/\.git$/, '');
       if (url.startsWith('git@github.com:')) {
         url = 'https://github.com/' + url.replace('git@github.com:', '');
+      } else if (url.startsWith('ssh://git@github.com/')) {
+        url = 'https://github.com/' + url.replace('ssh://git@github.com/', '');
+      } else if (url.startsWith('git://github.com/')) {
+        url = 'https://github.com/' + url.replace('git://github.com/', '');
+      } else if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        url = 'https://' + url;
       }
-      window.open(url, '_blank');
+      try {
+        await openUrl(url);
+      } catch (e) {
+        console.error('URLオープン失敗:', e);
+        window.open(url, '_blank');
+      }
     }
   }
 
@@ -38,6 +60,7 @@
       case 'LocalOnly': return { text: 'ローカルのみ', class: 'badge-clean' };
       case 'BackupNeeded': return { text: '要バックアップ', class: 'badge-backup-needed' };
       case 'UpToDate': return { text: '同期済み', class: 'badge-clean' };
+      case 'Offline': return { text: 'ドライブ非接続', class: 'badge-untracked' };
       default: return { text: status, class: 'badge-clean' };
     }
   }
@@ -45,7 +68,7 @@
   $: badge = getStatusBadge(repo.status);
 </script>
 
-<div class="repo-card geek-panel" class:compact class:needs-backup={repo.needsBackup}>
+<div class="repo-card geek-panel" class:compact class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing}>
   <div class="card-header">
     <div class="repo-title">
       <h3 class="name">{repo.name}</h3>
@@ -55,7 +78,14 @@
     </div>
 
     <div class="badges">
-      <span class="badge {badge.class}">{badge.text}</span>
+      {#if isCurrentProcessing}
+        <span class="badge badge-processing">
+          <RefreshCw size={10} class="spin" />
+          {activeStep || 'バックアップ中...'}
+        </span>
+      {:else}
+        <span class="badge {badge.class}">{badge.text}</span>
+      {/if}
       
       {#if repo.source === 'Local'}
         <span class="type-pill" title="ローカル環境のみ"><HardDrive size={10} /> ローカル</span>
@@ -110,7 +140,7 @@
       </button>
     {/if}
 
-    {#if repo.remoteUrl}
+    {#if repo.remoteUrl || (repo.owner && repo.name)}
       <button class="btn btn-secondary btn-sm" on:click={openGithub} title="GitHubを開く">
         <ExternalLink size={11} />
         <span>GitHub</span>
@@ -121,7 +151,7 @@
       class="btn btn-sm {repo.needsBackup ? 'btn-accent' : 'btn-secondary'}"
       on:click={() => onBackup(repo)}
       disabled={isBackingUp}
-      title="バックアップを実行"
+      title={repo.needsBackup ? "バックアップを実行" : "最新状態（クリックで再バックアップ確認）"}
     >
       <Play size={11} />
       <span>バックアップ</span>
@@ -272,9 +302,24 @@
     padding-top: 6px;
   }
 
+  .repo-card.processing {
+    border-color: var(--accent-cyan);
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.2);
+  }
+
+  :global(.badge-processing) {
+    background: rgba(56, 189, 248, 0.15) !important;
+    color: #38bdf8 !important;
+    border: 1px solid rgba(56, 189, 248, 0.4) !important;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
   .btn-sm {
     padding: 3px 6px;
     font-size: 0.72rem;
   }
 </style>
+
 

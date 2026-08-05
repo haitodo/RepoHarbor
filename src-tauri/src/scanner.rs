@@ -1,5 +1,6 @@
 use crate::models::LocalRepo;
-use std::path::Path;
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
 
@@ -20,11 +21,21 @@ fn create_silent_command(program: &str) -> Command {
 
 /// ローカル指定パス一覧からGitリポジトリを再帰的に検索
 pub fn scan_local_repositories(roots: &[String]) -> Vec<LocalRepo> {
-    let mut repos = Vec::new();
+    scan_local_repositories_with_cache(roots, &[])
+}
+
+/// キャッシュ保護機能付きローカルリポジトリ検索
+pub fn scan_local_repositories_with_cache(
+    roots: &[String],
+    existing_cache: &[LocalRepo],
+) -> Vec<LocalRepo> {
+    let mut repo_dirs: Vec<PathBuf> = Vec::new();
+    let mut inaccessible_roots: Vec<String> = Vec::new();
 
     for root_str in roots {
         let root = Path::new(root_str);
         if !root.exists() || !root.is_dir() {
+            inaccessible_roots.push(root_str.clone());
             continue;
         }
 
@@ -45,16 +56,42 @@ pub fn scan_local_repositories(roots: &[String]) -> Vec<LocalRepo> {
         for entry in walker.filter_map(|e| e.ok()) {
             if entry.file_type().is_dir() && entry.file_name() == ".git" {
                 if let Some(parent) = entry.path().parent() {
-                    if let Some(repo_info) = inspect_git_repository(parent) {
-                        repos.push(repo_info);
-                    }
+                    repo_dirs.push(parent.to_path_buf());
                 }
             }
         }
     }
 
-    // 重複パスの排除
-    repos.dedup_by(|a, b| a.path == b.path);
+    // 重複パスの除外
+    repo_dirs.sort();
+    repo_dirs.dedup();
+
+    // Rayon による並列リポジトリ探査
+    let mut repos: Vec<LocalRepo> = repo_dirs
+        .into_par_iter()
+        .filter_map(|dir| inspect_git_repository(&dir))
+        .collect();
+
+    // アクセス不能（非接続）なスキャンルートに含まれる既存キャッシュを保持
+    for cached in existing_cache {
+        let cached_path_norm = cached.path.to_lowercase().replace('/', "\\");
+        let is_from_inaccessible = inaccessible_roots.iter().any(|root_str| {
+            let root_norm = root_str.to_lowercase().replace('/', "\\");
+            cached_path_norm.starts_with(&root_norm)
+        });
+
+        if is_from_inaccessible {
+            if !repos.iter().any(|r| r.path.eq_ignore_ascii_case(&cached.path)) {
+                let mut preserved = cached.clone();
+                if !Path::new(&preserved.path).exists() {
+                    preserved.git_status_summary = "Offline".to_string();
+                }
+                repos.push(preserved);
+            }
+        }
+    }
+
+    repos.dedup_by(|a, b| a.path.eq_ignore_ascii_case(&b.path));
     repos
 }
 
@@ -152,4 +189,29 @@ fn parse_git_status(status_output: &str) -> (String, bool, bool) {
     };
 
     (summary.to_string(), has_untracked, has_modified || has_untracked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scan_local_repositories_with_cache_preserves_offline_cache() {
+        let roots = vec!["Z:\\InaccessibleDrive\\Repos".to_string()];
+        let existing_cache = vec![LocalRepo {
+            name: "offline-repo".to_string(),
+            path: "Z:\\InaccessibleDrive\\Repos\\offline-repo".to_string(),
+            remote_url: None,
+            head_sha: Some("abc1234".to_string()),
+            current_branch: Some("main".to_string()),
+            git_status_summary: "Clean".to_string(),
+            has_untracked: false,
+            is_dirty: false,
+        }];
+
+        let result = scan_local_repositories_with_cache(&roots, &existing_cache);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, "offline-repo");
+        assert_eq!(result[0].git_status_summary, "Offline");
+    }
 }

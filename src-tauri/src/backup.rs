@@ -25,19 +25,39 @@ pub fn perform_backup_single(
     custom_excludes: &[String],
     state_map: &mut BackupStateMap,
 ) -> BackupResult {
-    let timestamp = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    perform_backup_single_with_progress(repo, backup_dest, custom_excludes, state_map, |_| {})
+}
+
+/// ステップ進捗コールバック付きの単一リポジトリバックアップ実行
+pub fn perform_backup_single_with_progress<F>(
+    repo: &MatchedRepo,
+    backup_dest: &str,
+    custom_excludes: &[String],
+    state_map: &mut BackupStateMap,
+    on_step: F,
+) -> BackupResult
+where
+    F: Fn(&str),
+{
+    let timestamp = Local::now().to_rfc3339();
     let dest_path = Path::new(backup_dest);
 
-    if backup_dest.trim().is_empty() {
+    if backup_dest.trim().is_empty() || !dest_path.exists() {
         return BackupResult {
             repo_name: repo.name.clone(),
             success: false,
-            message: "バックアップ先ディレクトリが設定されていません。".to_string(),
+            skipped: false,
+            message: format!(
+                "バックアップ先 ({}) にアクセスできません。外付けドライブが接続されているか確認してください。",
+                backup_dest
+            ),
             source_files_copied: 0,
             bundle_created: false,
             timestamp,
         };
     }
+
+    on_step("バックアップ初期化中...");
 
     let repos_dir = dest_path.join("Repositories").join(&repo.name);
     let mirrors_dir = dest_path.join("GitMirror");
@@ -46,6 +66,39 @@ pub fn perform_backup_single(
     let _ = fs::create_dir_all(&repos_dir);
     let _ = fs::create_dir_all(&mirrors_dir);
     let _ = fs::create_dir_all(&logs_dir);
+
+    let bundle_path_check = mirrors_dir.join(format!("{}.bundle", repo.name));
+    let mirror_git_check = mirrors_dir.join(format!("{}.git", repo.name));
+    let target_exists = repos_dir.exists() || bundle_path_check.exists() || mirror_git_check.exists();
+
+    // 最新状態かつ出力が存在する場合はスキップ
+    if !repo.needs_backup && target_exists {
+        on_step("最新状態のためスキップ");
+        let result = BackupResult {
+            repo_name: repo.name.clone(),
+            success: true,
+            skipped: true,
+            message: "既に最新の状態です（変更がないためスキップされました）。".to_string(),
+            source_files_copied: 0,
+            bundle_created: false,
+            timestamp: timestamp.clone(),
+        };
+
+        let log_file = logs_dir.join(format!("backup_{}.log", Local::now().format("%Y%m%d")));
+        let log_entry = format!(
+            "[{}] Repo: {}, Status: SKIPPED, Copied: 0 files, Bundle: false, Message: {}\n",
+            timestamp,
+            repo.name,
+            result.message
+        );
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_file)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, log_entry.as_bytes()));
+
+        return result;
+    }
 
     // Glob パターンのコンパイル
     let compiled_patterns: Vec<Pattern> = custom_excludes
@@ -56,6 +109,7 @@ pub fn perform_backup_single(
     let mut result = BackupResult {
         repo_name: repo.name.clone(),
         success: true,
+        skipped: false,
         message: String::new(),
         source_files_copied: 0,
         bundle_created: false,
@@ -68,6 +122,7 @@ pub fn perform_backup_single(
         let local_path = Path::new(local_path_str);
         if local_path.exists() {
             // 1. ローカルソースコードの差分コピー
+            on_step("ソースファイルコピー中...");
             match copy_local_source_files(local_path, &repos_dir, &compiled_patterns) {
                 Ok(count) => {
                     result.source_files_copied = count;
@@ -79,6 +134,7 @@ pub fn perform_backup_single(
             }
 
             // 2. git bundle による Git 履歴バックアップ
+            on_step("Git bundle 生成中...");
             let bundle_name = format!("{}.bundle", repo.name);
             let bundle_path = mirrors_dir.join(&bundle_name);
 
@@ -97,6 +153,7 @@ pub fn perform_backup_single(
         }
     } else if let Some(ref remote_url) = repo.remote_url {
         // ローカル無し: git clone --mirror または git remote update
+        on_step("リモートミラー同期中...");
         let mirror_repo_dir = mirrors_dir.join(format!("{}.git", repo.name));
         match sync_remote_mirror(remote_url, &mirror_repo_dir) {
             Ok(_) => {
@@ -115,7 +172,13 @@ pub fn perform_backup_single(
 
     if result.success {
         if result.message.is_empty() {
-            result.message = "正常にバックアップされました。".to_string();
+            if result.source_files_copied > 0 {
+                result.message = format!("正常にバックアップされました。（新規・更新ファイル: {}件）", result.source_files_copied);
+            } else if result.bundle_created {
+                result.message = "正常にバックアップされました。（ソース変更なし / Git bundle更新）".to_string();
+            } else {
+                result.message = "正常にバックアップされました。".to_string();
+            }
         }
 
         // backup_state の更新
@@ -135,11 +198,18 @@ pub fn perform_backup_single(
 
     // ログ書き込み
     let log_file = logs_dir.join(format!("backup_{}.log", Local::now().format("%Y%m%d")));
+    let status_str = if result.skipped {
+        "SKIPPED"
+    } else if result.success {
+        "SUCCESS"
+    } else {
+        "FAILED"
+    };
     let log_entry = format!(
         "[{}] Repo: {}, Status: {}, Copied: {} files, Bundle: {}, Message: {}\n",
         timestamp,
         repo.name,
-        if result.success { "SUCCESS" } else { "FAILED" },
+        status_str,
         result.source_files_copied,
         result.bundle_created,
         result.message

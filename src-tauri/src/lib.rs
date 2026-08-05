@@ -13,9 +13,11 @@ use commands::*;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_window_state::Builder::default().build())
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_app_config,
+            get_local_cache,
             scan_local,
             fetch_github,
             match_all_repos,
