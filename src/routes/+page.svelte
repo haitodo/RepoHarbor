@@ -273,6 +273,59 @@
     }
   }
 
+  async function handleBackupSelected(selectedRepos: MatchedRepo[]) {
+    if (!config.backupDestination) {
+      showToast('設定画面でバックアップ保存先ルートディレクトリを指定してください。', 'error');
+      isSettingsOpen = true;
+      return;
+    }
+
+    const driveOk = await checkDriveConnected();
+    if (!driveOk) {
+      showToast(`バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
+      return;
+    }
+
+    if (selectedRepos.length === 0) {
+      showToast('バックアップ対象のリポジトリが選択されていません。', 'info');
+      return;
+    }
+
+    isBackingUp = true;
+    backupProgress = {
+      currentRepo: selectedRepos[0].name,
+      currentIndex: 1,
+      totalRepos: selectedRepos.length,
+      step: '開始準備中...',
+      isFinished: false,
+      successCount: 0,
+      failedCount: 0,
+      skippedCount: 0
+    };
+    try {
+      const results = await invoke<BackupResult[]>('backup_batch', {
+        repos: selectedRepos,
+        backupDest: config.backupDestination,
+        customExcludes: config.customExcludePatterns
+      });
+
+      const successCount = results.filter(r => r.success && !r.skipped).length;
+      const skippedCount = results.filter(r => r.skipped).length;
+      const failedCount = results.filter(r => !r.success).length;
+
+      let msg = `選択された ${results.length} 件中 ${successCount} 件バックアップ完了`;
+      if (skippedCount > 0) msg += ` (${skippedCount} 件スキップ)`;
+      if (failedCount > 0) msg += ` [${failedCount} 件失敗]`;
+      showToast(msg, failedCount > 0 ? 'error' : 'success');
+      await rematch();
+    } catch (e) {
+      showToast(`選択バックアップエラー: ${e}`, 'error');
+      backupProgress = null;
+    } finally {
+      isBackingUp = false;
+    }
+  }
+
   async function handleOpenExplorer(path: string) {
     try {
       await invoke('open_in_explorer', { path });
@@ -299,6 +352,7 @@
   <Header 
     repos={matchedRepos}
     bind:searchQuery={searchQuery}
+    backupDestination={config.backupDestination}
     {isScanning}
     {isBackingUp}
     {isDriveConnected}
@@ -307,6 +361,7 @@
     onBackupAll={handleBackupAll}
     onOpenSettings={() => isSettingsOpen = true}
     onOpenLogs={handleOpenLogs}
+    onOpenExplorer={handleOpenExplorer}
   />
 
   <div class="content-container">
@@ -323,7 +378,9 @@
       viewMode={config.viewMode || 'grid'}
       onViewModeChange={handleViewModeChange}
       onBackupSingle={handleBackupSingle}
+      onBackupSelected={handleBackupSelected}
       onOpenExplorer={handleOpenExplorer}
+      onOpenBackupExplorer={handleOpenExplorer}
       {isBackingUp}
       {isDriveConnected}
       activeRepoName={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.currentRepo : null}

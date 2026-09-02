@@ -72,11 +72,62 @@ fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
     None
 }
 
+/// バックアップ先の実在パスを解決 (Repositories/<name> または GitMirror/<name>.bundle/.git)
+fn resolve_backup_path(
+    backup_dest: Option<&str>,
+    name: &str,
+    entry: Option<&BackupStateEntry>,
+) -> Option<String> {
+    let dest_str = backup_dest?.trim();
+    if dest_str.is_empty() {
+        return None;
+    }
+    let dest = std::path::Path::new(dest_str);
+    if !dest.exists() {
+        return None;
+    }
+
+    // 1. entry の repo_dir または bundle を確認
+    if let Some(e) = entry {
+        if let Some(ref r_dir) = e.repo_dir {
+            let p = dest.join(r_dir);
+            if p.exists() {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+        if let Some(ref b_file) = e.bundle {
+            let p = dest.join(b_file);
+            if p.exists() {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    // 2. 既定フォルダ・ファイルのフォールバック確認
+    let repo_folder = dest.join("Repositories").join(name);
+    if repo_folder.exists() {
+        return Some(repo_folder.to_string_lossy().to_string());
+    }
+
+    let bundle_file = dest.join("GitMirror").join(format!("{}.bundle", name));
+    if bundle_file.exists() {
+        return Some(bundle_file.to_string_lossy().to_string());
+    }
+
+    let git_mirror = dest.join("GitMirror").join(format!("{}.git", name));
+    if git_mirror.exists() {
+        return Some(git_mirror.to_string_lossy().to_string());
+    }
+
+    None
+}
+
 /// リポジトリの照合とステータス判定
 pub fn match_repositories(
     github_repos: &[GitHubRepo],
     local_repos: &[LocalRepo],
     backup_state: &BackupStateMap,
+    backup_dest: Option<&str>,
 ) -> Vec<MatchedRepo> {
     let mut matched_map: HashMap<String, MatchedRepo> = HashMap::new();
 
@@ -91,6 +142,7 @@ pub fn match_repositories(
         } else {
             RepoSyncStatus::RemoteOnly
         };
+        let backup_path = resolve_backup_path(backup_dest, &gh.name, backup_entry);
 
         matched_map.insert(
             key.clone(),
@@ -109,6 +161,7 @@ pub fn match_repositories(
                 is_fork: gh.is_fork,
                 needs_backup,
                 local_git_status: None,
+                backup_path,
             },
         );
     }
@@ -146,6 +199,7 @@ pub fn match_repositories(
         let backup_entry = find_backup_entry(backup_state, &local.name, owner.as_deref());
         let last_backup = backup_entry.and_then(|s| s.last_backup.clone());
         let last_sha = backup_entry.and_then(|s| s.head.clone());
+        let backup_path = resolve_backup_path(backup_dest, &local.name, backup_entry);
 
         if let Some(key) = matched_key {
             // 両方に存在
@@ -157,6 +211,7 @@ pub fn match_repositories(
             entry.source = SourceType::Both;
             entry.head_sha = local.head_sha.clone();
             entry.last_backup = last_backup;
+            entry.backup_path = backup_path;
 
             // ステータス判定
             let needs_backup = check_local_needs_backup(
@@ -208,6 +263,7 @@ pub fn match_repositories(
                     is_fork: false,
                     needs_backup,
                     local_git_status: Some(local.git_status_summary.clone()),
+                    backup_path,
                 },
             );
         }
@@ -364,7 +420,7 @@ mod tests {
             visibility: "public".to_string(),
         };
 
-        let matched = match_repositories(&[gh_repo], &[], &backup_state);
+        let matched = match_repositories(&[gh_repo], &[], &backup_state, None);
         assert_eq!(matched.len(), 1);
         assert!(!matched[0].needs_backup);
         assert_eq!(matched[0].status, RepoSyncStatus::RemoteOnly);

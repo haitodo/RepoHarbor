@@ -65,7 +65,12 @@ pub fn match_all_repos(
     backup_dest: String,
 ) -> Vec<MatchedRepo> {
     let backup_state = load_backup_state(&app_handle, &backup_dest);
-    match_repositories(&github_repos, &local_repos, &backup_state)
+    match_repositories(
+        &github_repos,
+        &local_repos,
+        &backup_state,
+        Some(&backup_dest),
+    )
 }
 
 #[tauri::command]
@@ -83,6 +88,8 @@ pub async fn backup_single_repo(
             ));
         }
 
+        let config = config::load_config(&app_handle);
+        let github_token = config.github_token.clone();
         let mut backup_state = load_backup_state(&app_handle, &backup_dest);
 
         let app = app_handle.clone();
@@ -109,6 +116,7 @@ pub async fn backup_single_repo(
             &repo,
             &backup_dest,
             &custom_excludes,
+            github_token.as_deref(),
             &mut backup_state,
             move |step_msg| {
                 let payload = BackupProgressPayload {
@@ -169,6 +177,8 @@ pub async fn backup_batch(
             ));
         }
 
+        let config = config::load_config(&app_handle);
+        let github_token = config.github_token.clone();
         let mut backup_state = load_backup_state(&app_handle, &backup_dest);
         let mut results = Vec::new();
         let total = repos.len();
@@ -204,6 +214,7 @@ pub async fn backup_batch(
                 repo,
                 &backup_dest,
                 &custom_excludes,
+                github_token.as_deref(),
                 &mut backup_state,
                 move |step_msg| {
                     let _ = app_step.emit(
@@ -268,7 +279,19 @@ pub fn open_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    cmd.arg(path);
+    #[cfg(target_os = "windows")]
+    {
+        if p.is_file() {
+            cmd.arg(format!("/select,{}", path));
+        } else {
+            cmd.arg(path);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.arg(path);
+    }
+
     cmd.spawn()
         .map_err(|e| format!("エクスプローラー起動失敗: {}", e))?;
 

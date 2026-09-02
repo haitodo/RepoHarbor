@@ -23,9 +23,17 @@ pub fn perform_backup_single(
     repo: &MatchedRepo,
     backup_dest: &str,
     custom_excludes: &[String],
+    github_token: Option<&str>,
     state_map: &mut BackupStateMap,
 ) -> BackupResult {
-    perform_backup_single_with_progress(repo, backup_dest, custom_excludes, state_map, |_| {})
+    perform_backup_single_with_progress(
+        repo,
+        backup_dest,
+        custom_excludes,
+        github_token,
+        state_map,
+        |_| {},
+    )
 }
 
 /// ステップ進捗コールバック付きの単一リポジトリバックアップ実行
@@ -33,6 +41,7 @@ pub fn perform_backup_single_with_progress<F>(
     repo: &MatchedRepo,
     backup_dest: &str,
     custom_excludes: &[String],
+    github_token: Option<&str>,
     state_map: &mut BackupStateMap,
     on_step: F,
 ) -> BackupResult
@@ -63,13 +72,17 @@ where
     let mirrors_dir = dest_path.join("GitMirror");
     let logs_dir = dest_path.join("Logs");
 
-    let _ = fs::create_dir_all(&repos_dir);
     let _ = fs::create_dir_all(&mirrors_dir);
     let _ = fs::create_dir_all(&logs_dir);
 
     let bundle_path_check = mirrors_dir.join(format!("{}.bundle", repo.name));
     let mirror_git_check = mirrors_dir.join(format!("{}.git", repo.name));
-    let target_exists = repos_dir.exists() || bundle_path_check.exists() || mirror_git_check.exists();
+    let target_exists = (repos_dir.exists()
+        && repos_dir
+            .read_dir()
+            .map_or(false, |mut i| i.next().is_some()))
+        || bundle_path_check.exists()
+        || mirror_git_check.exists();
 
     // 最新状態かつ出力が存在する場合はスキップ
     if !repo.needs_backup && target_exists {
@@ -121,6 +134,9 @@ where
     if let Some(ref local_path_str) = repo.local_path {
         let local_path = Path::new(local_path_str);
         if local_path.exists() {
+            // ローカルバックアップ用ディレクトリを作成
+            let _ = fs::create_dir_all(&repos_dir);
+
             // 1. ローカルソースコードの差分コピー
             on_step("ソースファイルコピー中...");
             match copy_local_source_files(local_path, &repos_dir, &compiled_patterns) {
@@ -155,7 +171,7 @@ where
         // ローカル無し: git clone --mirror または git remote update
         on_step("リモートミラー同期中...");
         let mirror_repo_dir = mirrors_dir.join(format!("{}.git", repo.name));
-        match sync_remote_mirror(remote_url, &mirror_repo_dir) {
+        match sync_remote_mirror(remote_url, &mirror_repo_dir, github_token) {
             Ok(_) => {
                 result.bundle_created = true;
                 bundle_rel_path = Some(format!("GitMirror/{}.git", repo.name));
@@ -343,9 +359,28 @@ fn create_git_bundle(repo_dir: &Path, bundle_path: &Path) -> Result<(), String> 
 }
 
 /// ローカル無しリポジトリに対する `git clone --mirror` または `git remote update`
-fn sync_remote_mirror(remote_url: &str, mirror_dir: &Path) -> Result<(), String> {
+fn sync_remote_mirror(
+    remote_url: &str,
+    mirror_dir: &Path,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let mut cmd = create_silent_command("git");
+
+    // GitHub token が提供されている場合、HTTPリクエストヘッダーに安全に付与
+    if let Some(t) = token {
+        let t_clean = t.trim();
+        if !t_clean.is_empty()
+            && (remote_url.starts_with("https://") || remote_url.starts_with("http://"))
+        {
+            cmd.arg("-c");
+            cmd.arg(format!(
+                "http.extraHeader=AUTHORIZATION: bearer {}",
+                t_clean
+            ));
+        }
+    }
+
     if mirror_dir.exists() {
-        let mut cmd = create_silent_command("git");
         cmd.current_dir(mirror_dir).args(&["remote", "update"]);
         let output = cmd
             .output()
@@ -359,7 +394,6 @@ fn sync_remote_mirror(remote_url: &str, mirror_dir: &Path) -> Result<(), String>
         if let Some(parent) = mirror_dir.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let mut cmd = create_silent_command("git");
         cmd.args(&[
             "clone",
             "--mirror",

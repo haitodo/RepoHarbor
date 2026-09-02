@@ -18,6 +18,9 @@
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
+  export let onOpenBackupExplorer: ((path: string) => void) | undefined = undefined;
+  export let selected: boolean = false;
+  export let onToggleSelect: ((repo: MatchedRepo) => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
   export let activeRepoName: string | null = null;
@@ -56,7 +59,17 @@
   $: gitBadge = getGitBadge(repo.localGitStatus);
 </script>
 
-<tr class="repo-row" class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing}>
+<tr class="repo-row" class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing} class:selected>
+  <td class="col-select">
+    <input 
+      type="checkbox" 
+      class="row-checkbox"
+      checked={selected}
+      on:change={() => onToggleSelect && onToggleSelect(repo)}
+      title="選択"
+    />
+  </td>
+
   <td class="col-status">
     {#if isCurrentProcessing}
       <span class="badge badge-processing">
@@ -130,9 +143,21 @@
   <td class="col-actions">
     <div class="action-buttons">
       {#if repo.localPath}
-        <button class="btn btn-secondary btn-xs" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} title="フォルダを開く">
+        <button class="btn btn-secondary btn-xs" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} title="ローカル作業フォルダを開く">
           <Folder size={11} />
           <span>開く</span>
+        </button>
+      {/if}
+
+      {#if repo.backupPath}
+        <button 
+          class="btn btn-secondary btn-xs" 
+          on:click={() => repo.backupPath && onOpenBackupExplorer && onOpenBackupExplorer(repo.backupPath)}
+          disabled={!isDriveConnected}
+          title={!isDriveConnected ? "保存先ドライブが未接続です" : `バックアップ保存先を開く: ${repo.backupPath}`}
+        >
+          <HardDrive size={11} />
+          <span>保存先</span>
         </button>
       {/if}
 
@@ -159,6 +184,22 @@
 <style>
   .repo-row {
     white-space: nowrap;
+  }
+
+  .repo-row.selected {
+    background: rgba(59, 130, 246, 0.08);
+  }
+
+  .col-select {
+    width: 32px;
+    text-align: center;
+    padding: 6px 8px;
+  }
+
+  .row-checkbox {
+    cursor: pointer;
+    accent-color: #2563eb;
+    vertical-align: middle;
   }
 
   .repo-row.needs-backup {

@@ -18,6 +18,9 @@
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
+  export let onOpenBackupExplorer: ((path: string) => void) | undefined = undefined;
+  export let selected: boolean = false;
+  export let onToggleSelect: ((repo: MatchedRepo) => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
   export let activeRepoName: string | null = null;
@@ -58,10 +61,17 @@
   $: gitBadge = getGitBadge(repo.localGitStatus);
 </script>
 
-<div class="repo-card geek-panel" class:compact class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing}>
+<div class="repo-card geek-panel" class:compact class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing} class:selected>
   <div class="card-header">
     <div class="repo-title">
-      <h3 class="name">{repo.name}</h3>
+      <input 
+        type="checkbox" 
+        class="repo-checkbox"
+        checked={selected}
+        on:change={() => onToggleSelect && onToggleSelect(repo)}
+        title="選択"
+      />
+      <h3 class="name" title={repo.name}>{repo.name}</h3>
       {#if repo.owner}
         <span class="owner">/{repo.owner}</span>
       {/if}
@@ -127,9 +137,21 @@
 
   <div class="card-actions">
     {#if repo.localPath}
-      <button class="btn btn-secondary btn-sm" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} title="フォルダを開く">
+      <button class="btn btn-secondary btn-sm" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} title="ローカル作業フォルダを開く">
         <Folder size={11} />
         <span>開く</span>
+      </button>
+    {/if}
+
+    {#if repo.backupPath}
+      <button 
+        class="btn btn-secondary btn-sm" 
+        on:click={() => repo.backupPath && onOpenBackupExplorer && onOpenBackupExplorer(repo.backupPath)} 
+        disabled={!isDriveConnected}
+        title={!isDriveConnected ? "保存先ドライブが未接続です" : `バックアップ保存先を開く: ${repo.backupPath}`}
+      >
+        <HardDrive size={11} />
+        <span>保存先</span>
       </button>
     {/if}
 
@@ -160,6 +182,18 @@
     padding: 10px 12px;
     position: relative;
     background: var(--bg-surface);
+  }
+
+  .repo-card.selected {
+    border-color: var(--accent-blue);
+    background: rgba(59, 130, 246, 0.04);
+  }
+
+  .repo-checkbox {
+    cursor: pointer;
+    accent-color: #2563eb;
+    margin-right: 3px;
+    flex-shrink: 0;
   }
 
   .repo-card.compact {

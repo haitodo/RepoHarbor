@@ -6,12 +6,15 @@
     FileText, 
     Search,
     RefreshCw,
-    Terminal
+    Terminal,
+    HardDrive,
+    AlertTriangle
   } from 'lucide-svelte';
   import type { MatchedRepo } from '$lib/types';
 
   export let repos: MatchedRepo[] = [];
   export let searchQuery: string = '';
+  export let backupDestination: string = '';
   export let isScanning: boolean = false;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
@@ -21,6 +24,7 @@
   export let onBackupAll: () => void;
   export let onOpenSettings: () => void;
   export let onOpenLogs: () => void;
+  export let onOpenExplorer: ((path: string) => void) | undefined = undefined;
 
   $: totalCount = repos.length;
   $: backupNeededCount = repos.filter(r => r.needsBackup).length;
@@ -40,6 +44,30 @@
       </div>
       <span class="subtitle">Gitミラー & ローカルバックアップ管理</span>
     </div>
+  </div>
+
+  <!-- バックアップ先ドライブ状態インジケーター -->
+  <div class="drive-container">
+    {#if backupDestination && backupDestination.trim()}
+      <button 
+        class="drive-pill" 
+        class:connected={isDriveConnected} 
+        class:disconnected={!isDriveConnected}
+        on:click={() => isDriveConnected && onOpenExplorer && onOpenExplorer(backupDestination)}
+        title={isDriveConnected ? `保存先フォルダを開く: ${backupDestination}` : `未接続: ${backupDestination}`}
+      >
+        <HardDrive size={12} class="drive-icon" />
+        <span class="drive-path">{backupDestination}</span>
+        <span class="status-indicator" class:online={isDriveConnected} title={isDriveConnected ? "ドライブ接続中" : "ドライブ未接続"}>
+          {isDriveConnected ? "接続中" : "未接続"}
+        </span>
+      </button>
+    {:else}
+      <button class="drive-pill not-configured" on:click={onOpenSettings} title="設定画面で保存先を設定してください">
+        <AlertTriangle size={12} class="drive-icon-warn" />
+        <span class="drive-path">保存先未設定</span>
+      </button>
+    {/if}
   </div>
 
   <div class="search-container">
@@ -170,6 +198,77 @@
   .subtitle {
     font-size: 0.68rem;
     color: var(--text-dim);
+  }
+
+  .drive-container {
+    display: flex;
+    align-items: center;
+  }
+
+  .drive-pill {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-color);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all 0.12s ease;
+    max-width: 260px;
+  }
+
+  .drive-pill:hover {
+    border-color: var(--border-hover);
+    color: var(--text-main);
+  }
+
+  .drive-pill.connected {
+    border-color: rgba(35, 197, 94, 0.3);
+  }
+
+  .drive-pill.disconnected {
+    border-color: rgba(239, 68, 68, 0.4);
+    background: rgba(239, 68, 68, 0.06);
+  }
+
+  .drive-pill.not-configured {
+    border-color: rgba(245, 158, 11, 0.4);
+    background: rgba(245, 158, 11, 0.06);
+  }
+
+  :global(.drive-icon) {
+    color: var(--accent-cyan);
+    flex-shrink: 0;
+  }
+
+  :global(.drive-icon-warn) {
+    color: var(--accent-amber);
+    flex-shrink: 0;
+  }
+
+  .drive-path {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text-main);
+  }
+
+  .status-indicator {
+    padding: 1px 4px;
+    border-radius: 2px;
+    font-size: 0.64rem;
+    flex-shrink: 0;
+    background: rgba(239, 68, 68, 0.15);
+    color: #f87171;
+  }
+
+  .status-indicator.online {
+    background: rgba(35, 197, 94, 0.15);
+    color: #4ade80;
   }
 
   .search-container {

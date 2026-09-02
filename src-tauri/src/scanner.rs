@@ -39,24 +39,37 @@ pub fn scan_local_repositories_with_cache(
             continue;
         }
 
-        // WalkDir を使用して .git ディレクトリを探索 (最大深度8レベル程度に制限)
+        // WalkDir を使用してリポジトリ探索 (.git 内部や巨大キャッシュフォルダはスキップ)
         let walker = WalkDir::new(root)
             .max_depth(8)
             .into_iter()
             .filter_entry(|e| {
-                // .git の中身は再帰走査しない
-                if e.file_name() == ".git" && e.depth() > 0 {
+                if !e.file_type().is_dir() {
                     return true;
                 }
-                // node_modules や target などの巨大フォルダは走査スキップ
                 let name = e.file_name().to_string_lossy();
-                name != "node_modules" && name != "target" && name != ".venv" && name != "vendor"
+                let lower = name.to_lowercase();
+                // .git フォルダの内部は再帰走査しない
+                if lower == ".git" {
+                    return false;
+                }
+                // 依存関係やビルド生成物、システムフォルダは走査スキップ
+                lower != "node_modules"
+                    && lower != "target"
+                    && lower != ".venv"
+                    && lower != "venv"
+                    && lower != "vendor"
+                    && lower != ".cargo"
+                    && lower != ".rustup"
+                    && lower != "$recycle.bin"
+                    && lower != "system volume information"
             });
 
         for entry in walker.filter_map(|e| e.ok()) {
-            if entry.file_type().is_dir() && entry.file_name() == ".git" {
-                if let Some(parent) = entry.path().parent() {
-                    repo_dirs.push(parent.to_path_buf());
+            if entry.file_type().is_dir() {
+                // ディレクトリ直下に .git が存在するか確認
+                if entry.path().join(".git").exists() {
+                    repo_dirs.push(entry.path().to_path_buf());
                 }
             }
         }

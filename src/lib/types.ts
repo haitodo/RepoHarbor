@@ -61,7 +61,16 @@ export interface MatchedRepo {
     isFork: boolean;
     needsBackup: boolean;
     localGitStatus?: string;
+    backupPath?: string;
 }
+
+export type SortOption =
+    | 'name-asc'
+    | 'name-desc'
+    | 'needs-backup'
+    | 'modified'
+    | 'backup-desc'
+    | 'backup-asc';
 
 export interface BackupResult {
     repoName: string;

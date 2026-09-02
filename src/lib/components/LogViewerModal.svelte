@@ -1,10 +1,37 @@
 <script lang="ts">
-  import { X, RefreshCw, Terminal } from 'lucide-svelte';
+  import { X, RefreshCw, Terminal, Copy, Check, Filter } from 'lucide-svelte';
 
   export let logs: string[] = [];
   export let isOpen: boolean = false;
   export let onClose: () => void;
   export let onRefresh: () => void;
+
+  let filterType: 'all' | 'success' | 'failed' | 'skipped' = 'all';
+  let searchQuery: string = '';
+  let copied: boolean = false;
+
+  $: filteredLogs = logs.filter(line => {
+    if (filterType === 'success' && !line.includes('SUCCESS')) return false;
+    if (filterType === 'failed' && !line.includes('FAILED')) return false;
+    if (filterType === 'skipped' && !line.includes('SKIPPED')) return false;
+
+    if (searchQuery.trim()) {
+      return line.toLowerCase().includes(searchQuery.toLowerCase());
+    }
+    return true;
+  });
+
+  async function copyLogs() {
+    try {
+      await navigator.clipboard.writeText(filteredLogs.join('\n'));
+      copied = true;
+      setTimeout(() => {
+        copied = false;
+      }, 2000);
+    } catch (e) {
+      console.error('クリップボードコピー失敗:', e);
+    }
+  }
 </script>
 
 {#if isOpen}
@@ -26,16 +53,68 @@
         </div>
       </div>
 
+      <!-- フィルター・検索バー -->
+      <div class="log-toolbar">
+        <div class="filter-tabs">
+          <button 
+            class="filter-tab" 
+            class:active={filterType === 'all'} 
+            on:click={() => filterType = 'all'}
+          >
+            すべて ({logs.length})
+          </button>
+          <button 
+            class="filter-tab success" 
+            class:active={filterType === 'success'} 
+            on:click={() => filterType = 'success'}
+          >
+            成功
+          </button>
+          <button 
+            class="filter-tab skipped" 
+            class:active={filterType === 'skipped'} 
+            on:click={() => filterType = 'skipped'}
+          >
+            スキップ
+          </button>
+          <button 
+            class="filter-tab failed" 
+            class:active={filterType === 'failed'} 
+            on:click={() => filterType = 'failed'}
+          >
+            エラー
+          </button>
+        </div>
+
+        <div class="log-search-group">
+          <input 
+            type="text" 
+            placeholder="ログ内を検索..." 
+            bind:value={searchQuery}
+            class="log-search-input"
+          />
+          <button class="btn btn-secondary btn-sm" on:click={copyLogs} disabled={filteredLogs.length === 0} title="表示中のログをコピー">
+            {#if copied}
+              <Check size={12} class="text-success" />
+              <span>コピー完了</span>
+            {:else}
+              <Copy size={12} />
+              <span>コピー</span>
+            {/if}
+          </button>
+        </div>
+      </div>
+
       <div class="modal-body">
-        {#if logs.length === 0}
+        {#if filteredLogs.length === 0}
           <div class="empty-log">
-            <p>[ログ記録がありません]</p>
-            <span>バックアップ処理が実行されると、詳細な実行ログがリアルタイムに表示されます。</span>
+            <p>[条件に一致するログ記録がありません]</p>
+            <span>フィルター条件を変更するか、バックアップを実行してください。</span>
           </div>
         {:else}
           <div class="log-console">
-            {#each logs as line, i}
-              <div class="log-line" class:success={line.includes('SUCCESS')} class:failed={line.includes('FAILED')}>
+            {#each filteredLogs as line, i}
+              <div class="log-line" class:success={line.includes('SUCCESS')} class:failed={line.includes('FAILED')} class:skipped={line.includes('SKIPPED')}>
                 <span class="line-num">{(i + 1).toString().padStart(3, '0')}</span>
                 <span class="line-content">{line}</span>
               </div>
@@ -45,6 +124,7 @@
       </div>
 
       <div class="modal-footer">
+        <span class="log-stats">表示中: {filteredLogs.length} / {logs.length} 行</span>
         <button class="btn btn-secondary" on:click={onClose}>閉じる</button>
       </div>
     </div>
@@ -151,12 +231,101 @@
     background: rgba(239, 68, 68, 0.08);
   }
 
+  .log-line.skipped {
+    color: #94a3b8;
+    background: rgba(148, 163, 184, 0.04);
+  }
+
+  .log-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-color);
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .filter-tabs {
+    display: flex;
+    gap: 3px;
+  }
+
+  .filter-tab {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-dim);
+    padding: 2px 7px;
+    border-radius: var(--radius-sm);
+    font-size: 0.72rem;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+
+  .filter-tab:hover {
+    color: var(--text-main);
+    background: var(--bg-surface-elevated);
+    border-color: var(--border-color);
+  }
+
+  .filter-tab.active {
+    color: #ffffff;
+    background: #1e293b;
+    border-color: #3b82f6;
+    font-weight: 600;
+  }
+
+  .filter-tab.success.active {
+    border-color: rgba(34, 197, 94, 0.5);
+    color: #4ade80;
+  }
+
+  .filter-tab.skipped.active {
+    border-color: rgba(148, 163, 184, 0.5);
+    color: #cbd5e1;
+  }
+
+  .filter-tab.failed.active {
+    border-color: rgba(239, 68, 68, 0.5);
+    color: #f87171;
+  }
+
+  .log-search-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .log-search-input {
+    width: 140px;
+    padding: 3px 6px;
+    font-size: 0.72rem;
+  }
+
+  .log-stats {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-dim);
+  }
+
   .modal-footer {
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
+    justify-content: space-between;
     padding: 8px 14px;
     border-top: 1px solid var(--border-color);
     background: var(--bg-surface-elevated);
+  }
+
+  .btn-sm {
+    padding: 3px 6px;
+    font-size: 0.72rem;
+  }
+
+  :global(.text-success) {
+    color: var(--accent-green);
   }
 </style>
 

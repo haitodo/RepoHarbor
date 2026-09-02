@@ -134,6 +134,8 @@ pub struct MatchedRepo {
     pub is_fork: bool,
     pub needs_backup: bool,
     pub local_git_status: Option<String>,
+    /// バックアップ先の実在パス (Repositories/<name> または GitMirror/<name>.bundle/.git)
+    pub backup_path: Option<String>,
 }
 
 /// `backup_state.json` に記録するリポジトリごとのバックアップ状態
