@@ -297,6 +297,15 @@
     }
   }
 
+  async function handleUpdateUserCategories(newCategories: string[]) {
+    config = { ...config, userCategories: newCategories };
+    try {
+      await invoke('save_app_config', { config });
+    } catch (e) {
+      console.error('カテゴリ更新保存エラー:', e);
+    }
+  }
+
   async function handleBackupSingleCustomTarget(target: CustomBackupTarget) {
     const hasCustom = !!(target.customDestination && target.customDestination.trim());
     if (!hasCustom && !config.backupDestination) {
@@ -558,6 +567,7 @@
     <RepoList 
       repos={matchedRepos}
       {customTargets}
+      userCategories={config.userCategories || []}
       {searchQuery}
       viewMode={config.viewMode || 'grid'}
       onViewModeChange={handleViewModeChange}
@@ -590,6 +600,8 @@
     target={editingTarget}
     defaultType={defaultTargetType}
     globalBackupDest={config.backupDestination}
+    userCategories={config.userCategories || []}
+    onUpdateCategories={handleUpdateUserCategories}
     onClose={() => isTargetEditOpen = false}
     onSave={handleSaveCustomTarget}
   />

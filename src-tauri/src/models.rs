@@ -69,6 +69,19 @@ pub struct AppConfig {
     /// 登録済みのカスタムファイル・フォルダ対象一覧
     #[serde(default)]
     pub custom_targets: Vec<CustomBackupTarget>,
+    /// ユーザーが定義・編集したカテゴリ一覧
+    #[serde(default = "default_user_categories")]
+    pub user_categories: Vec<String>,
+}
+
+fn default_user_categories() -> Vec<String> {
+    vec![
+        "ドキュメント".to_string(),
+        "設定・環境".to_string(),
+        "プロジェクト".to_string(),
+        "メディア".to_string(),
+        "その他".to_string(),
+    ]
 }
 
 impl Default for AppConfig {
@@ -93,13 +106,15 @@ impl Default for AppConfig {
             custom_exclude_patterns: vec![
                 "node_modules/**".to_string(),
                 "target/**".to_string(),
-                ".venv/**".to_string(),
+                ".git/**".to_string(),
                 "dist/**".to_string(),
                 "build/**".to_string(),
-                "*.tmp".to_string(),
+                ".next/**".to_string(),
+                "vendor/**".to_string(),
             ],
-            view_mode: default_view_mode(),
+            view_mode: "grid".to_string(),
             custom_targets: Vec::new(),
+            user_categories: default_user_categories(),
         }
     }
 }

@@ -21,6 +21,7 @@
 
   export let repos: MatchedRepo[] = [];
   export let customTargets: CustomBackupTarget[] = [];
+  export let userCategories: string[] = [];
   export let searchQuery: string = '';
   export let onBackupSingle: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
@@ -61,11 +62,7 @@
     new Set([
       'all',
       'Git',
-      'Documents',
-      'Configs',
-      'Projects',
-      'Media',
-      'Other',
+      ...(userCategories && userCategories.length > 0 ? userCategories : ['Documents', 'Configs', 'Projects', 'Media', 'Other']),
       ...customTargets.map(t => t.category).filter(Boolean)
     ])
   );
@@ -113,7 +110,7 @@
     // カテゴリフィルタ
     if (activeCategory !== 'all') {
       if (activeCategory === 'Git') return false;
-      if (target.category !== activeCategory) return false;
+      if (getCategoryLabel(target.category) !== getCategoryLabel(activeCategory)) return false;
     }
 
     // 検索クエリ

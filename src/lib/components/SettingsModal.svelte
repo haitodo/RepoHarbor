@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { openGithubUrl } from '$lib/utils';
-  import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Terminal, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info } from 'lucide-svelte';
+  import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Terminal, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info, Tag, RotateCcw } from 'lucide-svelte';
   import type { AppConfig } from '$lib/types';
 
   export let config: AppConfig;
@@ -12,6 +12,7 @@
   let localConfig: AppConfig = JSON.parse(JSON.stringify(config));
   let newPathInput: string = '';
   let newPatternInput: string = '';
+  let newCategoryInput: string = '';
   let showTokenGuide: boolean = false;
 
   async function openGitHubTokenPage() {
@@ -20,6 +21,9 @@
 
   $: if (isOpen) {
     localConfig = JSON.parse(JSON.stringify(config));
+    if (!localConfig.userCategories || localConfig.userCategories.length === 0) {
+      localConfig.userCategories = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
+    }
   }
 
   function addScanPath() {
@@ -64,6 +68,24 @@
 
   function removeExcludePattern(index: number) {
     localConfig.customExcludePatterns = localConfig.customExcludePatterns.filter((_, i) => i !== index);
+  }
+
+  function addCategory() {
+    const trimmed = newCategoryInput.trim();
+    if (trimmed && !(localConfig.userCategories || []).includes(trimmed)) {
+      localConfig.userCategories = [...(localConfig.userCategories || []), trimmed];
+      newCategoryInput = '';
+    }
+  }
+
+  function removeCategory(index: number) {
+    if ((localConfig.userCategories || []).length > 1) {
+      localConfig.userCategories = (localConfig.userCategories || []).filter((_, i) => i !== index);
+    }
+  }
+
+  function resetCategories() {
+    localConfig.userCategories = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
   }
 
   function handleSave() {
@@ -253,6 +275,43 @@
             />
             <button class="btn btn-secondary" on:click={addExcludePattern}>
               <Plus size={13} /> 追加
+            </button>
+          </div>
+        </div>
+
+        <!-- ファイル・フォルダ カテゴリ一覧 (Categories) -->
+        <div class="section">
+          <div class="section-title">
+            <Tag size={13} class="sec-icon" />
+            <h3>ファイル・フォルダ カテゴリ一覧</h3>
+          </div>
+          <p class="section-desc">バックアップ対象の分類で使用するカテゴリの管理・追加・削除ができます。</p>
+          
+          <div class="patterns-grid">
+            {#each (localConfig.userCategories || ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他']) as cat, index}
+              <div class="pattern-chip">
+                <span>{cat}</span>
+                {#if (localConfig.userCategories || []).length > 1}
+                  <button type="button" class="btn-chip-remove" on:click={() => removeCategory(index)} title={`「${cat}」を削除`}>
+                    <X size={11} />
+                  </button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+
+          <div class="input-add-group">
+            <input 
+              type="text" 
+              placeholder="新しいカテゴリ名 (例: 業務資料, ゲームセーブ)" 
+              bind:value={newCategoryInput}
+              on:keydown={(e) => e.key === 'Enter' && addCategory()}
+            />
+            <button type="button" class="btn btn-secondary" on:click={addCategory} disabled={!newCategoryInput.trim()}>
+              <Plus size={13} /> 追加
+            </button>
+            <button type="button" class="btn btn-secondary" on:click={resetCategories} title="初期プリセットに戻す">
+              <RotateCcw size={12} /> リセット
             </button>
           </div>
         </div>

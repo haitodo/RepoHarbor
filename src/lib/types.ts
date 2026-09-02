@@ -27,6 +27,7 @@ export interface AppConfig {
     // 表示形式の選択肢 ('grid' | 'compact' | 'table')
     viewMode?: 'grid' | 'compact' | 'table';
     customTargets?: CustomBackupTarget[];
+    userCategories?: string[];
 }
 
 export interface LocalRepo {

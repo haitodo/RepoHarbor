@@ -7,14 +7,16 @@
   export let target: CustomBackupTarget | null = null;
   export let defaultType: 'folder' | 'file' = 'folder';
   export let globalBackupDest: string = '';
+  export let userCategories: string[] = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
+  export let onUpdateCategories: ((cats: string[]) => void) | undefined = undefined;
   export let onClose: () => void;
   export let onSave: (target: CustomBackupTarget) => void;
 
   let isDirectory: boolean = defaultType === 'folder';
   let name: string = '';
   let path: string = '';
-  let category: string = 'Documents';
-  let customCategoryInput: string = '';
+  let category: string = 'ドキュメント';
+  let newCategoryInput: string = '';
   let description: string = '';
   let enabled: boolean = true;
   let customExcludes: string[] = [];
@@ -22,21 +24,30 @@
   let useCustomDestination: boolean = false;
   let customDestination: string = '';
 
-  const presetCategories = [
-    { id: 'Documents', label: 'ドキュメント' },
-    { id: 'Configs', label: '設定・環境' },
-    { id: 'Projects', label: 'プロジェクト' },
-    { id: 'Media', label: 'メディア' },
-    { id: 'Other', label: 'その他' },
-  ];
+  function normalizeCategory(cat: string): string {
+    switch (cat) {
+      case 'Documents': return 'ドキュメント';
+      case 'Configs': return '設定・環境';
+      case 'Projects': return 'プロジェクト';
+      case 'Media': return 'メディア';
+      case 'Other': return 'その他';
+      default: return cat;
+    }
+  }
+
+  $: categoriesList = Array.from(new Set([
+    ...(userCategories && userCategories.length > 0 
+        ? userCategories.map(normalizeCategory) 
+        : ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他']),
+    ...(target?.category ? [normalizeCategory(target.category)] : [])
+  ]));
 
   $: if (isOpen) {
     if (target) {
       isDirectory = target.isDirectory;
       name = target.name;
       path = target.path;
-      category = target.category;
-      customCategoryInput = presetCategories.some(c => c.id === target?.category) ? '' : target.category;
+      category = normalizeCategory(target.category);
       description = target.description || '';
       enabled = target.enabled;
       customExcludes = [...(target.customExcludes || [])];
@@ -46,13 +57,38 @@
       isDirectory = defaultType === 'folder';
       name = '';
       path = '';
-      category = 'Documents';
-      customCategoryInput = '';
+      category = categoriesList[0] || 'ドキュメント';
       description = '';
       enabled = true;
       customExcludes = isDirectory ? ['*.tmp', '.cache/**', 'node_modules/**'] : [];
       useCustomDestination = false;
       customDestination = '';
+    }
+    newCategoryInput = '';
+  }
+
+  function addNewCategory() {
+    const trimmed = newCategoryInput.trim();
+    if (!trimmed) return;
+    if (!categoriesList.includes(trimmed)) {
+      const updated = [...categoriesList, trimmed];
+      if (onUpdateCategories) {
+        onUpdateCategories(updated);
+      }
+    }
+    category = trimmed;
+    newCategoryInput = '';
+  }
+
+  function removeCategory(catToRemove: string, e: Event) {
+    e.stopPropagation();
+    if (categoriesList.length <= 1) return;
+    const updated = categoriesList.filter(c => c !== catToRemove);
+    if (category === catToRemove) {
+      category = updated[0] || 'その他';
+    }
+    if (onUpdateCategories) {
+      onUpdateCategories(updated);
     }
   }
 
@@ -62,7 +98,7 @@
     return parts[parts.length - 1] || '';
   }
 
-  $: effectiveCategory = customCategoryInput.trim() ? customCategoryInput.trim() : category;
+  $: effectiveCategory = category ? normalizeCategory(category) : 'ドキュメント';
   $: targetBaseName = name.trim() || (path ? extractBasename(path) : '未設定');
   $: fileBaseName = path ? extractBasename(path) : 'ファイル';
 
@@ -143,7 +179,7 @@
       return;
     }
 
-    const finalCategory = customCategoryInput.trim() ? customCategoryInput.trim() : category;
+    const finalCategory = category ? normalizeCategory(category) : 'ドキュメント';
 
     const updatedTarget: CustomBackupTarget = {
       id: target?.id || `target-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -246,26 +282,47 @@
         <div class="section">
           <span class="field-label">カテゴリ分類</span>
           <div class="category-pills">
-            {#each presetCategories as cat}
+            {#each categoriesList as cat}
               <button 
                 type="button" 
                 class="cat-pill" 
-                class:active={category === cat.id && !customCategoryInput.trim()} 
-                on:click={() => { category = cat.id; customCategoryInput = ''; }}
+                class:active={normalizeCategory(category) === cat} 
+                on:click={() => { category = cat; }}
               >
                 <Tag size={11} />
-                <span>{cat.label}</span>
+                <span>{cat}</span>
+                {#if categoriesList.length > 1}
+                  <span 
+                    class="btn-cat-remove" 
+                    role="button"
+                    tabindex="0"
+                    on:click={(e) => removeCategory(cat, e)}
+                    on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && removeCategory(cat, e)}
+                    title={`「${cat}」カテゴリを候補から削除`}
+                  >
+                    <X size={10} />
+                  </span>
+                {/if}
               </button>
             {/each}
           </div>
           <div class="custom-cat-row">
-            <span class="sub-label">またはカスタムカテゴリ名:</span>
             <input 
               type="text" 
-              placeholder="例: GameSaves, Workspace" 
-              bind:value={customCategoryInput}
+              placeholder="新しいカテゴリ名を入力 (例: 業務資料, ゲームセーブ)" 
+              bind:value={newCategoryInput}
+              on:keydown={(e) => e.key === 'Enter' && addNewCategory()}
               class="input-sub"
             />
+            <button 
+              type="button" 
+              class="btn btn-secondary btn-xs" 
+              on:click={addNewCategory} 
+              disabled={!newCategoryInput.trim()}
+              title="新しいカテゴリを一覧に追加"
+            >
+              <Plus size={11} /> 追加
+            </button>
           </div>
         </div>
 
@@ -523,16 +580,27 @@
     font-weight: 600;
   }
 
+  .btn-cat-remove {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1px 2px;
+    margin-left: 3px;
+    border-radius: 2px;
+    color: var(--text-dim);
+    transition: all 0.1s ease;
+  }
+
+  .btn-cat-remove:hover {
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.2);
+  }
+
   .custom-cat-row {
     display: flex;
     align-items: center;
     gap: 8px;
     margin-top: 4px;
-  }
-
-  .sub-label {
-    font-size: 0.72rem;
-    color: var(--text-dim);
   }
 
   .input-sub {
