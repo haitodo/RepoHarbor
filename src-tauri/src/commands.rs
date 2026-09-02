@@ -1,9 +1,13 @@
-use crate::backup::perform_backup_single_with_progress;
+use crate::backup::{
+    check_custom_target_needs_backup, perform_backup_custom_target_with_progress,
+    perform_backup_single_with_progress, resolve_custom_target_dest_root,
+};
 use crate::config;
 use crate::github::fetch_github_repositories;
 use crate::matcher::match_repositories;
 use crate::models::{
-    AppConfig, BackupProgressPayload, BackupResult, GitHubRepo, LocalRepo, MatchedRepo,
+    AppConfig, BackupProgressPayload, BackupResult, CustomBackupTarget, GitHubRepo, LocalRepo,
+    MatchedRepo,
 };
 use crate::scanner::scan_local_repositories_with_cache;
 use crate::state::{load_backup_state, save_backup_state};
@@ -104,6 +108,7 @@ pub async fn backup_single_repo(
                 success_count,
                 failed_count,
                 skipped_count,
+                ..Default::default()
             };
             let _ = app.emit("backup-progress", payload);
         };
@@ -128,6 +133,7 @@ pub async fn backup_single_repo(
                     success_count: 0,
                     failed_count: 0,
                     skipped_count: 0,
+                    ..Default::default()
                 };
                 let _ = app_for_step.emit("backup-progress", payload);
             },
@@ -207,6 +213,7 @@ pub async fn backup_batch(
                     success_count,
                     failed_count,
                     skipped_count,
+                    ..Default::default()
                 },
             );
 
@@ -228,6 +235,7 @@ pub async fn backup_batch(
                             success_count: s_c,
                             failed_count: f_c,
                             skipped_count: sk_c,
+                            ..Default::default()
                         },
                     );
                 },
@@ -258,6 +266,7 @@ pub async fn backup_batch(
                 success_count,
                 failed_count,
                 skipped_count,
+                ..Default::default()
             },
         );
 
@@ -383,5 +392,278 @@ pub fn check_path_exists(path: String) -> bool {
         return false;
     }
     Path::new(trimmed).exists()
+}
+
+#[tauri::command]
+pub fn select_file(default_path: Option<String>) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new();
+    if let Some(ref p) = default_path {
+        if !p.trim().is_empty() {
+            let path_obj = Path::new(p);
+            if path_obj.is_file() {
+                if let Some(parent) = path_obj.parent() {
+                    dialog = dialog.set_directory(parent);
+                }
+            } else if path_obj.is_dir() {
+                dialog = dialog.set_directory(path_obj);
+            }
+        }
+    }
+    let res = dialog.pick_file();
+    res.map(|path| path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn backup_single_custom_target(
+    app_handle: tauri::AppHandle,
+    mut target: CustomBackupTarget,
+    backup_dest: String,
+) -> Result<BackupResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let has_custom = target.custom_destination.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if !has_custom && (backup_dest.trim().is_empty() || !Path::new(&backup_dest).exists()) {
+            return Err(format!(
+                "共通バックアップ保存先 ({}) にアクセスできません。外付けドライブが接続されているか確認してください。",
+                backup_dest
+            ));
+        }
+
+        let config = config::load_config(&app_handle);
+        let global_excludes = config.custom_exclude_patterns.clone();
+
+        let app = app_handle.clone();
+        let target_name = target.name.clone();
+        let emit_progress = move |step: &str, is_finished: bool, success_count: usize, failed_count: usize, skipped_count: usize, checked: usize, skipped: usize, copied: usize, bytes: u64| {
+            let payload = BackupProgressPayload {
+                current_repo: target_name.clone(),
+                current_index: 1,
+                total_repos: 1,
+                step: step.to_string(),
+                is_finished,
+                success_count,
+                failed_count,
+                skipped_count,
+                files_checked: checked,
+                files_skipped: skipped,
+                files_copied: copied,
+                bytes_transferred: bytes,
+            };
+            let _ = app.emit("backup-progress", payload);
+        };
+
+        emit_progress("差分検査の準備中...", false, 0, 0, 0, 0, 0, 0, 0);
+
+        let app_step = app_handle.clone();
+        let name_step = target.name.clone();
+        let result = perform_backup_custom_target_with_progress(
+            &mut target,
+            &backup_dest,
+            &global_excludes,
+            move |step_msg, checked, skipped, copied, bytes| {
+                let _ = app_step.emit(
+                    "backup-progress",
+                    BackupProgressPayload {
+                        current_repo: name_step.clone(),
+                        current_index: 1,
+                        total_repos: 1,
+                        step: step_msg.to_string(),
+                        is_finished: false,
+                        success_count: 0,
+                        failed_count: 0,
+                        skipped_count: 0,
+                        files_checked: checked,
+                        files_skipped: skipped,
+                        files_copied: copied,
+                        bytes_transferred: bytes,
+                    },
+                );
+            },
+        );
+
+        // AppConfig 内の対象ターゲットを更新して保存
+        let mut cfg = config::load_config(&app_handle);
+        if let Some(pos) = cfg.custom_targets.iter().position(|t| t.id == target.id) {
+            cfg.custom_targets[pos] = target.clone();
+            let _ = config::save_config(&app_handle, &cfg);
+        }
+
+        let (s_count, f_count, sk_count) = if result.skipped {
+            (0, 0, 1)
+        } else if result.success {
+            (1, 0, 0)
+        } else {
+            (0, 1, 0)
+        };
+
+        emit_progress(
+            if result.skipped {
+                "スキップ（差分なし）"
+            } else if result.success {
+                "完了"
+            } else {
+                "エラー"
+            },
+            true,
+            s_count,
+            f_count,
+            sk_count,
+            result.files_checked,
+            result.files_skipped,
+            result.source_files_copied,
+            result.bytes_transferred,
+        );
+
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("差分バックアップ処理中にエラーが発生しました: {}", e))?
+}
+
+#[tauri::command]
+pub async fn backup_custom_targets_batch(
+    app_handle: tauri::AppHandle,
+    targets: Vec<CustomBackupTarget>,
+    backup_dest: String,
+) -> Result<Vec<BackupResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let any_needs_global = targets.iter().any(|t| t.custom_destination.as_deref().unwrap_or("").trim().is_empty());
+        if any_needs_global && (backup_dest.trim().is_empty() || !Path::new(&backup_dest).exists()) {
+            return Err(format!(
+                "共通バックアップ保存先 ({}) にアクセスできません。外付けドライブが接続されているか確認してください。",
+                backup_dest
+            ));
+        }
+
+        let config = config::load_config(&app_handle);
+        let global_excludes = config.custom_exclude_patterns.clone();
+        let total = targets.len();
+        let mut results = Vec::new();
+        let mut success_count = 0;
+        let mut failed_count = 0;
+        let mut skipped_count = 0;
+
+        let mut updated_targets = Vec::new();
+
+        for (idx, mut target) in targets.into_iter().enumerate() {
+            let current_index = idx + 1;
+            let target_name = target.name.clone();
+
+            let app_step = app_handle.clone();
+            let name_step = target_name.clone();
+            let s_c = success_count;
+            let f_c = failed_count;
+            let sk_c = skipped_count;
+
+            let _ = app_handle.emit(
+                "backup-progress",
+                BackupProgressPayload {
+                    current_repo: target_name.clone(),
+                    current_index,
+                    total_repos: total,
+                    step: "準備中...".to_string(),
+                    is_finished: false,
+                    success_count,
+                    failed_count,
+                    skipped_count,
+                    ..Default::default()
+                },
+            );
+
+            let res = perform_backup_custom_target_with_progress(
+                &mut target,
+                &backup_dest,
+                &global_excludes,
+                move |step_msg, checked, skipped, copied, bytes| {
+                    let _ = app_step.emit(
+                        "backup-progress",
+                        BackupProgressPayload {
+                            current_repo: name_step.clone(),
+                            current_index,
+                            total_repos: total,
+                            step: step_msg.to_string(),
+                            is_finished: false,
+                            success_count: s_c,
+                            failed_count: f_c,
+                            skipped_count: sk_c,
+                            files_checked: checked,
+                            files_skipped: skipped,
+                            files_copied: copied,
+                            bytes_transferred: bytes,
+                        },
+                    );
+                },
+            );
+
+            if res.skipped {
+                skipped_count += 1;
+            } else if res.success {
+                success_count += 1;
+            } else {
+                failed_count += 1;
+            }
+
+            results.push(res);
+            updated_targets.push(target);
+        }
+
+        // 設定内のターゲット情報を更新
+        let mut cfg = config::load_config(&app_handle);
+        for ut in updated_targets {
+            if let Some(pos) = cfg.custom_targets.iter().position(|t| t.id == ut.id) {
+                cfg.custom_targets[pos] = ut;
+            }
+        }
+        let _ = config::save_config(&app_handle, &cfg);
+
+        let _ = app_handle.emit(
+            "backup-progress",
+            BackupProgressPayload {
+                current_repo: "一括完了".to_string(),
+                current_index: total,
+                total_repos: total,
+                step: "ファイル・フォルダの一括差分バックアップ完了".to_string(),
+                is_finished: true,
+                success_count,
+                failed_count,
+                skipped_count,
+                ..Default::default()
+            },
+        );
+
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("ファイル一括差分バックアップ処理中にエラーが発生しました: {}", e))?
+}
+
+#[tauri::command]
+pub fn check_custom_targets_status(
+    app_handle: tauri::AppHandle,
+    backup_dest: String,
+) -> Vec<CustomBackupTarget> {
+    let mut config = config::load_config(&app_handle);
+    let global_excludes = config.custom_exclude_patterns.clone();
+
+    for target in config.custom_targets.iter_mut() {
+        if let Some(dest_root) = resolve_custom_target_dest_root(target, &backup_dest) {
+            let actual_path = if target.is_directory {
+                dest_root
+            } else {
+                let file_name = Path::new(&target.path).file_name().unwrap_or_default();
+                dest_root.join(file_name)
+            };
+            if actual_path.exists() {
+                target.backup_path = Some(actual_path.to_string_lossy().to_string());
+            }
+        }
+        target.needs_backup = check_custom_target_needs_backup(
+            target,
+            &backup_dest,
+            &global_excludes,
+        );
+    }
+
+    let _ = config::save_config(&app_handle, &config);
+    config.custom_targets
 }
 

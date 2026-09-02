@@ -5,9 +5,18 @@
   import Header from '$lib/components/Header.svelte';
   import RepoList from '$lib/components/RepoList.svelte';
   import SettingsModal from '$lib/components/SettingsModal.svelte';
+  import TargetEditModal from '$lib/components/TargetEditModal.svelte';
   import LogViewerModal from '$lib/components/LogViewerModal.svelte';
   import BackupProgressBanner from '$lib/components/BackupProgressBanner.svelte';
-  import type { AppConfig, MatchedRepo, LocalRepo, GitHubRepo, BackupResult, BackupProgressPayload } from '$lib/types';
+  import type { 
+    AppConfig, 
+    MatchedRepo, 
+    LocalRepo, 
+    GitHubRepo, 
+    BackupResult, 
+    BackupProgressPayload,
+    CustomBackupTarget
+  } from '$lib/types';
   import '../app.css';
 
   let config: AppConfig = {
@@ -17,12 +26,14 @@
     excludeForks: false,
     excludeArchived: false,
     customExcludePatterns: [],
-    viewMode: 'grid'
+    viewMode: 'grid',
+    customTargets: []
   };
 
   let localRepos: LocalRepo[] = [];
   let githubRepos: GitHubRepo[] = [];
   let matchedRepos: MatchedRepo[] = [];
+  let customTargets: CustomBackupTarget[] = [];
   let logs: string[] = [];
 
   let searchQuery: string = '';
@@ -31,6 +42,10 @@
   let isDriveConnected: boolean = true;
   let isSettingsOpen: boolean = false;
   let isLogsOpen: boolean = false;
+  let isTargetEditOpen: boolean = false;
+  let editingTarget: CustomBackupTarget | null = null;
+  let defaultTargetType: 'folder' | 'file' = 'folder';
+
   let toastMessage: string | null = null;
   let toastType: 'success' | 'error' | 'info' = 'info';
 
@@ -42,7 +57,7 @@
     toastType = type;
     setTimeout(() => {
       if (toastMessage === msg) toastMessage = null;
-    }, 4000);
+    }, 4500);
   }
 
   async function checkDriveConnected(): Promise<boolean> {
@@ -72,6 +87,7 @@
     if (config.githubToken) {
       await handleFetchGithub();
     }
+    await checkCustomTargetsStatus();
   });
 
   onDestroy(() => {
@@ -83,9 +99,21 @@
   async function loadSettings() {
     try {
       config = await invoke<AppConfig>('get_config');
+      customTargets = config.customTargets || [];
       await checkDriveConnected();
     } catch (e) {
       console.error('設定の読み込みに失敗:', e);
+    }
+  }
+
+  async function checkCustomTargetsStatus() {
+    try {
+      customTargets = await invoke<CustomBackupTarget[]>('check_custom_targets_status', {
+        backupDest: config.backupDestination || ''
+      });
+      config = { ...config, customTargets };
+    } catch (e) {
+      console.error('カスタムターゲット変更確認エラー:', e);
     }
   }
 
@@ -219,107 +247,259 @@
     }
   }
 
-  async function handleBackupAll() {
-    if (!config.backupDestination) {
-      showToast('設定画面でバックアップ保存先ルートディレクトリを指定してください。', 'error');
+  function handleAddFolder() {
+    defaultTargetType = 'folder';
+    editingTarget = null;
+    isTargetEditOpen = true;
+  }
+
+  function handleAddFile() {
+    defaultTargetType = 'file';
+    editingTarget = null;
+    isTargetEditOpen = true;
+  }
+
+  function handleEditCustomTarget(target: CustomBackupTarget) {
+    editingTarget = target;
+    isTargetEditOpen = true;
+  }
+
+  async function handleDeleteCustomTarget(target: CustomBackupTarget) {
+    if (!confirm(`「${target.name}」をバックアップ対象から削除しますか？\n（バックアップ済みのファイルは削除されません）`)) {
+      return;
+    }
+    customTargets = customTargets.filter(t => t.id !== target.id);
+    config = { ...config, customTargets };
+    try {
+      await invoke('save_app_config', { config });
+      showToast(`「${target.name}」を削除しました。`, 'info');
+    } catch (e) {
+      showToast(`設定保存エラー: ${e}`, 'error');
+    }
+  }
+
+  async function handleSaveCustomTarget(savedTarget: CustomBackupTarget) {
+    const existingIndex = customTargets.findIndex(t => t.id === savedTarget.id);
+    if (existingIndex >= 0) {
+      customTargets[existingIndex] = savedTarget;
+    } else {
+      customTargets = [...customTargets, savedTarget];
+    }
+    customTargets = [...customTargets];
+    config = { ...config, customTargets };
+
+    try {
+      await invoke('save_app_config', { config });
+      showToast(`「${savedTarget.name}」を登録・保存しました。`, 'success');
+      await checkCustomTargetsStatus();
+    } catch (e) {
+      showToast(`設定保存エラー: ${e}`, 'error');
+    }
+  }
+
+  async function handleBackupSingleCustomTarget(target: CustomBackupTarget) {
+    const hasCustom = !!(target.customDestination && target.customDestination.trim());
+    if (!hasCustom && !config.backupDestination) {
+      showToast('設定画面で共通バックアップ保存先ルートディレクトリを指定するか、対象の個別保存先を設定してください。', 'error');
       isSettingsOpen = true;
       return;
     }
 
-    const driveOk = await checkDriveConnected();
-    if (!driveOk) {
-      showToast(`バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
-      return;
-    }
-
-    const targetRepos = matchedRepos.filter(r => r.needsBackup);
-    if (targetRepos.length === 0) {
-      showToast('バックアップが必要なリポジトリはありません（全件最新）。', 'info');
-      return;
+    if (!hasCustom) {
+      const driveOk = await checkDriveConnected();
+      if (!driveOk) {
+        showToast(`共通バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
+        return;
+      }
     }
 
     isBackingUp = true;
     backupProgress = {
-      currentRepo: targetRepos[0].name,
+      currentRepo: target.name,
       currentIndex: 1,
-      totalRepos: targetRepos.length,
-      step: '開始準備中...',
+      totalRepos: 1,
+      step: '差分検査準備中...',
       isFinished: false,
       successCount: 0,
       failedCount: 0,
-      skippedCount: 0
+      skippedCount: 0,
+      filesChecked: 0,
+      filesSkipped: 0,
+      filesCopied: 0,
+      bytesTransferred: 0
     };
+
     try {
-      const results = await invoke<BackupResult[]>('backup_batch', {
-        repos: targetRepos,
-        backupDest: config.backupDestination,
-        customExcludes: config.customExcludePatterns
+      const res = await invoke<BackupResult>('backup_single_custom_target', {
+        target,
+        backupDest: config.backupDestination || ''
       });
 
-      const successCount = results.filter(r => r.success && !r.skipped).length;
-      const skippedCount = results.filter(r => r.skipped).length;
-      const failedCount = results.filter(r => !r.success).length;
-
-      let msg = `${results.length} 件中 ${successCount} 件バックアップ完了`;
-      if (skippedCount > 0) msg += ` (${skippedCount} 件スキップ)`;
-      if (failedCount > 0) msg += ` [${failedCount} 件失敗]`;
-      showToast(msg, failedCount > 0 ? 'error' : 'success');
-      await rematch();
+      if (res.skipped) {
+        showToast(`${target.name}: 差分なし（全件メタデータ一致のためI/Oゼロでスキップ）。`, 'info');
+      } else if (res.success) {
+        showToast(`${target.name} の差分バックアップ完了！ (${res.sourceFilesCopied}件更新 / ${res.filesSkipped || 0}件I/O節約)`, 'success');
+      } else {
+        showToast(`${target.name} バックアップ失敗: ${res.message}`, 'error');
+      }
+      await checkCustomTargetsStatus();
     } catch (e) {
-      showToast(`一括バックアップエラー: ${e}`, 'error');
+      showToast(`バックアップエラー: ${e}`, 'error');
       backupProgress = null;
     } finally {
       isBackingUp = false;
     }
   }
 
-  async function handleBackupSelected(selectedRepos: MatchedRepo[]) {
-    if (!config.backupDestination) {
-      showToast('設定画面でバックアップ保存先ルートディレクトリを指定してください。', 'error');
-      isSettingsOpen = true;
+  async function handleBackupAll() {
+    const targetRepos = matchedRepos.filter(r => r.needsBackup);
+    const targetCustoms = customTargets.filter(t => t.enabled && t.needsBackup);
+    const totalCount = targetRepos.length + targetCustoms.length;
+
+    if (totalCount === 0) {
+      showToast('バックアップが必要な対象はありません（全件最新）。', 'info');
       return;
     }
 
-    const driveOk = await checkDriveConnected();
-    if (!driveOk) {
-      showToast(`バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
-      return;
-    }
+    const needsGlobal = targetRepos.length > 0 || targetCustoms.some(t => !t.customDestination || !t.customDestination.trim());
+    if (needsGlobal) {
+      if (!config.backupDestination) {
+        showToast('設定画面で共通バックアップ保存先ルートディレクトリを指定してください。', 'error');
+        isSettingsOpen = true;
+        return;
+      }
 
-    if (selectedRepos.length === 0) {
-      showToast('バックアップ対象のリポジトリが選択されていません。', 'info');
-      return;
+      const driveOk = await checkDriveConnected();
+      if (!driveOk) {
+        showToast(`共通バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
+        return;
+      }
     }
 
     isBackingUp = true;
     backupProgress = {
-      currentRepo: selectedRepos[0].name,
+      currentRepo: targetRepos[0]?.name || targetCustoms[0]?.name || '',
       currentIndex: 1,
-      totalRepos: selectedRepos.length,
+      totalRepos: totalCount,
       step: '開始準備中...',
       isFinished: false,
       successCount: 0,
       failedCount: 0,
       skippedCount: 0
     };
+
     try {
-      const results = await invoke<BackupResult[]>('backup_batch', {
-        repos: selectedRepos,
-        backupDest: config.backupDestination,
-        customExcludes: config.customExcludePatterns
-      });
+      let totalSuccess = 0;
+      let totalSkipped = 0;
+      let totalFailed = 0;
 
-      const successCount = results.filter(r => r.success && !r.skipped).length;
-      const skippedCount = results.filter(r => r.skipped).length;
-      const failedCount = results.filter(r => !r.success).length;
+      // 1. Git リポジトリの一括バックアップ
+      if (targetRepos.length > 0) {
+        const repoResults = await invoke<BackupResult[]>('backup_batch', {
+          repos: targetRepos,
+          backupDest: config.backupDestination,
+          customExcludes: config.customExcludePatterns
+        });
+        totalSuccess += repoResults.filter(r => r.success && !r.skipped).length;
+        totalSkipped += repoResults.filter(r => r.skipped).length;
+        totalFailed += repoResults.filter(r => !r.success).length;
+      }
 
-      let msg = `選択された ${results.length} 件中 ${successCount} 件バックアップ完了`;
-      if (skippedCount > 0) msg += ` (${skippedCount} 件スキップ)`;
-      if (failedCount > 0) msg += ` [${failedCount} 件失敗]`;
-      showToast(msg, failedCount > 0 ? 'error' : 'success');
+      // 2. カスタムターゲットの一括バックアップ
+      if (targetCustoms.length > 0) {
+        const customResults = await invoke<BackupResult[]>('backup_custom_targets_batch', {
+          targets: targetCustoms,
+          backupDest: config.backupDestination || ''
+        });
+        totalSuccess += customResults.filter(r => r.success && !r.skipped).length;
+        totalSkipped += customResults.filter(r => r.skipped).length;
+        totalFailed += customResults.filter(r => !r.success).length;
+      }
+
+      let msg = `一括差分保存完了: ${totalCount} 件中 ${totalSuccess} 件更新`;
+      if (totalSkipped > 0) msg += ` (${totalSkipped} 件スキップ)`;
+      if (totalFailed > 0) msg += ` [${totalFailed} 件失敗]`;
+      showToast(msg, totalFailed > 0 ? 'error' : 'success');
+
       await rematch();
+      await checkCustomTargetsStatus();
     } catch (e) {
-      showToast(`選択バックアップエラー: ${e}`, 'error');
+      showToast(`一括差分保存エラー: ${e}`, 'error');
+      backupProgress = null;
+    } finally {
+      isBackingUp = false;
+    }
+  }
+
+  async function handleBackupSelectedUnified(selectedRepos: MatchedRepo[], selectedCustoms: CustomBackupTarget[]) {
+    const totalCount = selectedRepos.length + selectedCustoms.length;
+    if (totalCount === 0) {
+      showToast('バックアップ対象が選択されていません。', 'info');
+      return;
+    }
+
+    const needsGlobal = selectedRepos.length > 0 || selectedCustoms.some(t => !t.customDestination || !t.customDestination.trim());
+    if (needsGlobal) {
+      if (!config.backupDestination) {
+        showToast('設定画面で共通バックアップ保存先ルートディレクトリを指定してください。', 'error');
+        isSettingsOpen = true;
+        return;
+      }
+
+      const driveOk = await checkDriveConnected();
+      if (!driveOk) {
+        showToast(`共通バックアップ保存先 (${config.backupDestination}) にアクセスできません。外付けドライブが接続されているか確認してください。`, 'error');
+        return;
+      }
+    }
+
+    isBackingUp = true;
+    backupProgress = {
+      currentRepo: selectedRepos[0]?.name || selectedCustoms[0]?.name || '',
+      currentIndex: 1,
+      totalRepos: totalCount,
+      step: '選択差分保存の準備中...',
+      isFinished: false,
+      successCount: 0,
+      failedCount: 0,
+      skippedCount: 0
+    };
+
+    try {
+      let totalSuccess = 0;
+      let totalSkipped = 0;
+      let totalFailed = 0;
+
+      if (selectedRepos.length > 0) {
+        const repoResults = await invoke<BackupResult[]>('backup_batch', {
+          repos: selectedRepos,
+          backupDest: config.backupDestination,
+          customExcludes: config.customExcludePatterns
+        });
+        totalSuccess += repoResults.filter(r => r.success && !r.skipped).length;
+        totalSkipped += repoResults.filter(r => r.skipped).length;
+        totalFailed += repoResults.filter(r => !r.success).length;
+      }
+
+      if (selectedCustoms.length > 0) {
+        const customResults = await invoke<BackupResult[]>('backup_custom_targets_batch', {
+          targets: selectedCustoms,
+          backupDest: config.backupDestination
+        });
+        totalSuccess += customResults.filter(r => r.success && !r.skipped).length;
+        totalSkipped += customResults.filter(r => r.skipped).length;
+        totalFailed += customResults.filter(r => !r.success).length;
+      }
+
+      let msg = `選択 ${totalCount} 件中 ${totalSuccess} 件差分保存完了`;
+      if (totalSkipped > 0) msg += ` (${totalSkipped} 件スキップ)`;
+      if (totalFailed > 0) msg += ` [${totalFailed} 件失敗]`;
+      showToast(msg, totalFailed > 0 ? 'error' : 'success');
+
+      await rematch();
+      await checkCustomTargetsStatus();
+    } catch (e) {
+      showToast(`選択差分保存エラー: ${e}`, 'error');
       backupProgress = null;
     } finally {
       isBackingUp = false;
@@ -351,6 +531,7 @@
 <main class="app-layout">
   <Header 
     repos={matchedRepos}
+    {customTargets}
     bind:searchQuery={searchQuery}
     backupDestination={config.backupDestination}
     {isScanning}
@@ -362,6 +543,8 @@
     onOpenSettings={() => isSettingsOpen = true}
     onOpenLogs={handleOpenLogs}
     onOpenExplorer={handleOpenExplorer}
+    onAddFolder={handleAddFolder}
+    onAddFile={handleAddFile}
   />
 
   <div class="content-container">
@@ -374,13 +557,21 @@
 
     <RepoList 
       repos={matchedRepos}
+      {customTargets}
       {searchQuery}
       viewMode={config.viewMode || 'grid'}
       onViewModeChange={handleViewModeChange}
       onBackupSingle={handleBackupSingle}
-      onBackupSelected={handleBackupSelected}
+      onBackupSelected={(repos) => handleBackupSelectedUnified(repos, [])}
+      onBackupCustomTarget={handleBackupSingleCustomTarget}
+      onEditCustomTarget={handleEditCustomTarget}
+      onDeleteCustomTarget={handleDeleteCustomTarget}
+      onBackupSelectedUnified={handleBackupSelectedUnified}
       onOpenExplorer={handleOpenExplorer}
       onOpenBackupExplorer={handleOpenExplorer}
+      onAddFolder={handleAddFolder}
+      onAddFile={handleAddFile}
+      onScanLocal={handleScanLocal}
       {isBackingUp}
       {isDriveConnected}
       activeRepoName={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.currentRepo : null}
@@ -393,6 +584,15 @@
       <span>{toastMessage}</span>
     </div>
   {/if}
+
+  <TargetEditModal 
+    isOpen={isTargetEditOpen}
+    target={editingTarget}
+    defaultType={defaultTargetType}
+    globalBackupDest={config.backupDestination}
+    onClose={() => isTargetEditOpen = false}
+    onSave={handleSaveCustomTarget}
+  />
 
   <SettingsModal 
     {config}

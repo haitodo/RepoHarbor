@@ -1,7 +1,9 @@
 <script lang="ts">
   import RepoCard from './RepoCard.svelte';
   import RepoTableRow from './RepoTableRow.svelte';
-  import type { MatchedRepo, SortOption } from '$lib/types';
+  import CustomTargetCard from './CustomTargetCard.svelte';
+  import CustomTargetTableRow from './CustomTargetTableRow.svelte';
+  import type { MatchedRepo, CustomBackupTarget, SortOption } from '$lib/types';
   import { 
     Layers, 
     LayoutGrid, 
@@ -10,27 +12,42 @@
     Play, 
     X, 
     ArrowUpDown, 
-    CheckCircle2 
+    CheckCircle2,
+    FolderPlus,
+    FilePlus,
+    FolderSearch,
+    Tag
   } from 'lucide-svelte';
 
   export let repos: MatchedRepo[] = [];
+  export let customTargets: CustomBackupTarget[] = [];
   export let searchQuery: string = '';
   export let onBackupSingle: (repo: MatchedRepo) => void;
   export let onOpenExplorer: (path: string) => void;
   export let onOpenBackupExplorer: ((path: string) => void) | undefined = undefined;
   export let onBackupSelected: ((repos: MatchedRepo[]) => void) | undefined = undefined;
+  export let onBackupCustomTarget: ((target: CustomBackupTarget) => void) | undefined = undefined;
+  export let onEditCustomTarget: ((target: CustomBackupTarget) => void) | undefined = undefined;
+  export let onDeleteCustomTarget: ((target: CustomBackupTarget) => void) | undefined = undefined;
+  export let onBackupSelectedUnified: ((selectedRepos: MatchedRepo[], selectedTargets: CustomBackupTarget[]) => void) | undefined = undefined;
+  export let onAddFolder: (() => void) | undefined = undefined;
+  export let onAddFile: (() => void) | undefined = undefined;
+  export let onScanLocal: (() => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
   export let activeRepoName: string | null = null;
   export let activeStep: string | null = null;
 
-  let activeTab: string = 'all';
   type ViewMode = 'grid' | 'compact' | 'table';
   export let viewMode: ViewMode = 'grid';
   export let onViewModeChange: ((mode: ViewMode) => void) | undefined = undefined;
 
-  let sortBy: SortOption = 'name-asc';
-  let selectedIds: Set<string> = new Set();
+  let activeTab: string = 'all';
+  let activeCategory: string = 'all';
+  let sortBy: SortOption = 'needs-backup';
+
+  let selectedRepoIds: Set<string> = new Set();
+  let selectedTargetIds: Set<string> = new Set();
 
   function setViewMode(mode: ViewMode) {
     viewMode = mode;
@@ -39,8 +56,43 @@
     }
   }
 
+  // カテゴリ一覧の動的抽出
+  $: allCategories = Array.from(
+    new Set([
+      'all',
+      'Git',
+      'Documents',
+      'Configs',
+      'Projects',
+      'Media',
+      'Other',
+      ...customTargets.map(t => t.category).filter(Boolean)
+    ])
+  );
+
+  function getCategoryLabel(cat: string): string {
+    switch (cat) {
+      case 'all': return '全カテゴリ';
+      case 'Git': return 'Gitリポジトリ';
+      case 'Documents': return 'ドキュメント';
+      case 'Configs': return '設定・環境';
+      case 'Projects': return 'プロジェクト';
+      case 'Media': return 'メディア';
+      case 'Other': return 'その他';
+      default: return cat;
+    }
+  }
+
+  // フィルタリング: Git リポジトリ
   $: filteredRepos = repos.filter(repo => {
-    // 検索フィルタ
+    // タブによる大分類フィルタ
+    if (activeTab === 'custom') return false;
+    if (activeTab === 'needed' && !repo.needsBackup) return false;
+
+    // カテゴリフィルタ
+    if (activeCategory !== 'all' && activeCategory !== 'Git') return false;
+
+    // 検索クエリ
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       const nameMatch = repo.name.toLowerCase().includes(q);
@@ -49,34 +101,42 @@
       if (!nameMatch && !ownerMatch && !pathMatch) return false;
     }
 
-    // タブフィルタ
-    switch (activeTab) {
-      case 'needed': return repo.needsBackup;
-      case 'modified': return !!(repo.localGitStatus && repo.localGitStatus !== 'Clean');
-      case 'remote': return repo.source === 'GitHub';
-      case 'local': return repo.source === 'Local';
-      case 'uptodate': return !repo.needsBackup && repo.status !== 'Offline';
-      default: return true;
-    }
+    return true;
   });
 
+  // フィルタリング: ファイル・フォルダ (Custom Targets)
+  $: filteredTargets = customTargets.filter(target => {
+    // タブによる大分類フィルタ
+    if (activeTab === 'git') return false;
+    if (activeTab === 'needed' && (!target.enabled || !target.needsBackup)) return false;
+
+    // カテゴリフィルタ
+    if (activeCategory !== 'all') {
+      if (activeCategory === 'Git') return false;
+      if (target.category !== activeCategory) return false;
+    }
+
+    // 検索クエリ
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      const nameMatch = target.name.toLowerCase().includes(q);
+      const pathMatch = target.path.toLowerCase().includes(q);
+      const catMatch = target.category.toLowerCase().includes(q);
+      const descMatch = target.description?.toLowerCase().includes(q);
+      if (!nameMatch && !pathMatch && !catMatch && !descMatch) return false;
+    }
+
+    return true;
+  });
+
+  // ソート処理
   $: sortedRepos = [...filteredRepos].sort((a, b) => {
     switch (sortBy) {
-      case 'name-asc':
-        return a.name.localeCompare(b.name);
-      case 'name-desc':
-        return b.name.localeCompare(a.name);
+      case 'name-asc': return a.name.localeCompare(b.name);
+      case 'name-desc': return b.name.localeCompare(a.name);
       case 'needs-backup':
-        if (a.needsBackup !== b.needsBackup) {
-          return a.needsBackup ? -1 : 1;
-        }
+        if (a.needsBackup !== b.needsBackup) return a.needsBackup ? -1 : 1;
         return a.name.localeCompare(b.name);
-      case 'modified': {
-        const aMod = !!(a.localGitStatus && a.localGitStatus !== 'Clean');
-        const bMod = !!(b.localGitStatus && b.localGitStatus !== 'Clean');
-        if (aMod !== bMod) return aMod ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      }
       case 'backup-desc':
         if (!a.lastBackup && !b.lastBackup) return a.name.localeCompare(b.name);
         if (!a.lastBackup) return 1;
@@ -87,55 +147,95 @@
         if (!a.lastBackup) return -1;
         if (!b.lastBackup) return 1;
         return new Date(a.lastBackup).getTime() - new Date(b.lastBackup).getTime();
-      default:
-        return 0;
+      default: return 0;
     }
   });
 
-  $: allFilteredSelected = sortedRepos.length > 0 && sortedRepos.every(r => selectedIds.has(r.id));
-
-  function toggleSelect(repo: MatchedRepo) {
-    if (selectedIds.has(repo.id)) {
-      selectedIds.delete(repo.id);
-    } else {
-      selectedIds.add(repo.id);
+  $: sortedTargets = [...filteredTargets].sort((a, b) => {
+    switch (sortBy) {
+      case 'name-asc': return a.name.localeCompare(b.name);
+      case 'name-desc': return b.name.localeCompare(a.name);
+      case 'needs-backup':
+        if (a.needsBackup !== b.needsBackup) return a.needsBackup ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      case 'backup-desc':
+        if (!a.lastBackup && !b.lastBackup) return a.name.localeCompare(b.name);
+        if (!a.lastBackup) return 1;
+        if (!b.lastBackup) return -1;
+        return new Date(b.lastBackup).getTime() - new Date(a.lastBackup).getTime();
+      case 'backup-asc':
+        if (!a.lastBackup && !b.lastBackup) return a.name.localeCompare(b.name);
+        if (!a.lastBackup) return -1;
+        if (!b.lastBackup) return 1;
+        return new Date(a.lastBackup).getTime() - new Date(b.lastBackup).getTime();
+      default: return 0;
     }
-    selectedIds = new Set(selectedIds);
+  });
+
+  $: totalFilteredCount = sortedRepos.length + sortedTargets.length;
+  $: totalSelectedCount = selectedRepoIds.size + selectedTargetIds.size;
+  $: allFilteredSelected = totalFilteredCount > 0 && 
+    sortedRepos.every(r => selectedRepoIds.has(r.id)) && 
+    sortedTargets.every(t => selectedTargetIds.has(t.id));
+
+  function toggleSelectRepo(repo: MatchedRepo) {
+    if (selectedRepoIds.has(repo.id)) {
+      selectedRepoIds.delete(repo.id);
+    } else {
+      selectedRepoIds.add(repo.id);
+    }
+    selectedRepoIds = new Set(selectedRepoIds);
+  }
+
+  function toggleSelectTarget(target: CustomBackupTarget) {
+    if (selectedTargetIds.has(target.id)) {
+      selectedTargetIds.delete(target.id);
+    } else {
+      selectedTargetIds.add(target.id);
+    }
+    selectedTargetIds = new Set(selectedTargetIds);
   }
 
   function toggleSelectAllFiltered() {
     if (allFilteredSelected) {
-      for (const r of sortedRepos) {
-        selectedIds.delete(r.id);
-      }
+      for (const r of sortedRepos) selectedRepoIds.delete(r.id);
+      for (const t of sortedTargets) selectedTargetIds.delete(t.id);
     } else {
-      for (const r of sortedRepos) {
-        selectedIds.add(r.id);
-      }
+      for (const r of sortedRepos) selectedRepoIds.add(r.id);
+      for (const t of sortedTargets) selectedTargetIds.add(t.id);
     }
-    selectedIds = new Set(selectedIds);
+    selectedRepoIds = new Set(selectedRepoIds);
+    selectedTargetIds = new Set(selectedTargetIds);
   }
 
   function selectNeedsBackupOnly() {
-    selectedIds.clear();
+    selectedRepoIds.clear();
+    selectedTargetIds.clear();
     for (const r of sortedRepos) {
-      if (r.needsBackup) {
-        selectedIds.add(r.id);
-      }
+      if (r.needsBackup) selectedRepoIds.add(r.id);
     }
-    selectedIds = new Set(selectedIds);
+    for (const t of sortedTargets) {
+      if (t.enabled && t.needsBackup) selectedTargetIds.add(t.id);
+    }
+    selectedRepoIds = new Set(selectedRepoIds);
+    selectedTargetIds = new Set(selectedTargetIds);
   }
 
   function clearSelection() {
-    selectedIds.clear();
-    selectedIds = new Set();
+    selectedRepoIds.clear();
+    selectedTargetIds.clear();
+    selectedRepoIds = new Set();
+    selectedTargetIds = new Set();
   }
 
-  function handleBackupSelectedRepos() {
-    if (!onBackupSelected) return;
-    const targets = repos.filter(r => selectedIds.has(r.id));
-    if (targets.length > 0) {
-      onBackupSelected(targets);
+  function handleBackupSelectedUnified() {
+    const targetRepos = repos.filter(r => selectedRepoIds.has(r.id));
+    const targetCustoms = customTargets.filter(t => selectedTargetIds.has(t.id));
+
+    if (onBackupSelectedUnified) {
+      onBackupSelectedUnified(targetRepos, targetCustoms);
+    } else if (onBackupSelected && targetRepos.length > 0) {
+      onBackupSelected(targetRepos);
     }
   }
 
@@ -150,45 +250,62 @@
     }
   }
 
-  const tabs = [
-    { id: 'all', label: 'すべて' },
-    { id: 'needed', label: '要バックアップ' },
-    { id: 'modified', label: '未コミット/未追跡' },
-    { id: 'remote', label: 'GitHubのみ' },
-    { id: 'local', label: 'ローカルのみ' },
-    { id: 'uptodate', label: '同期済み' }
-  ];
+  $: totalGitNeeds = repos.filter(r => r.needsBackup).length;
+  $: totalTargetNeeds = customTargets.filter(t => t.enabled && t.needsBackup).length;
+  $: totalAllNeeds = totalGitNeeds + totalTargetNeeds;
 </script>
 
 <div class="repo-list-container">
+  <!-- 大分類タブバー -->
   <div class="tabs-bar">
     <div class="tabs-list">
-      {#each tabs as tab}
-        <button 
-          class="tab-item" 
-          class:active={activeTab === tab.id}
-          on:click={() => activeTab = tab.id}
-        >
-          {tab.label}
-        </button>
-      {/each}
+      <button 
+        class="tab-item" 
+        class:active={activeTab === 'all'}
+        on:click={() => activeTab = 'all'}
+      >
+        すべて ({repos.length + customTargets.length})
+      </button>
+
+      <button 
+        class="tab-item" 
+        class:active={activeTab === 'git'}
+        on:click={() => activeTab = 'git'}
+      >
+        Gitリポジトリ ({repos.length})
+      </button>
+
+      <button 
+        class="tab-item" 
+        class:active={activeTab === 'custom'}
+        on:click={() => activeTab = 'custom'}
+      >
+        ファイル・フォルダ ({customTargets.length})
+      </button>
+
+      <button 
+        class="tab-item needed-tab" 
+        class:active={activeTab === 'needed'}
+        on:click={() => activeTab = 'needed'}
+      >
+        要差分保存 ({totalAllNeeds})
+      </button>
     </div>
 
     <div class="toolbar-right">
       <div class="sort-box">
         <ArrowUpDown size={12} class="sort-icon" />
         <select bind:value={sortBy} class="sort-select" title="並び替え">
+          <option value="needs-backup">要保存優先</option>
           <option value="name-asc">名前 (昇順 A-Z)</option>
           <option value="name-desc">名前 (降順 Z-A)</option>
-          <option value="needs-backup">要バックアップ優先</option>
-          <option value="modified">未コミット変更優先</option>
           <option value="backup-desc">最終バックアップ (新しい順)</option>
           <option value="backup-asc">最終バックアップ (古い順)</option>
         </select>
       </div>
 
       <div class="result-count">
-        <span>表示: {sortedRepos.length} / {repos.length}件</span>
+        <span>表示: {totalFilteredCount}件</span>
       </div>
 
       <div class="view-mode-toggle">
@@ -220,27 +337,51 @@
     </div>
   </div>
 
+  <!-- カテゴリ絞り込みチップバー -->
+  <div class="categories-filter-bar">
+    <div class="filter-label">
+      <Tag size={12} />
+      <span>カテゴリ:</span>
+    </div>
+    <div class="filter-chips">
+      {#each allCategories as cat}
+        <button 
+          class="cat-chip" 
+          class:active={activeCategory === cat}
+          on:click={() => activeCategory = cat}
+        >
+          {getCategoryLabel(cat)}
+        </button>
+      {/each}
+    </div>
+  </div>
+
   <!-- 複数選択時の一括アクションバー -->
-  {#if selectedIds.size > 0}
+  {#if totalSelectedCount > 0}
     <div class="selection-bar geek-panel">
       <div class="selection-info">
         <CheckCircle2 size={15} class="selection-icon" />
-        <span class="selection-count"><strong>{selectedIds.size}</strong> 件選択中</span>
+        <span class="selection-count">
+          <strong>{totalSelectedCount}</strong> 件選択中 
+          <span class="selection-detail">
+            (Git: {selectedRepoIds.size}件, Files: {selectedTargetIds.size}件)
+          </span>
+        </span>
       </div>
 
       <div class="selection-actions">
         <button 
           class="btn btn-primary btn-sm" 
-          on:click={handleBackupSelectedRepos}
+          on:click={handleBackupSelectedUnified}
           disabled={isBackingUp || !isDriveConnected}
-          title={!isDriveConnected ? "保存先ドライブが未接続です" : "選択したリポジトリを一括バックアップ"}
+          title={!isDriveConnected ? "保存先ドライブが未接続です" : "選択した全対象を一括差分バックアップ"}
         >
           <Play size={12} />
-          <span>選択分をバックアップ ({selectedIds.size})</span>
+          <span>選択分を一括差分保存 ({totalSelectedCount})</span>
         </button>
 
         <button class="btn btn-secondary btn-sm" on:click={selectNeedsBackupOnly}>
-          <span>要バックアップのみ選択</span>
+          <span>要保存のみ選択</span>
         </button>
 
         <button class="btn btn-secondary btn-sm" on:click={toggleSelectAllFiltered}>
@@ -254,11 +395,33 @@
     </div>
   {/if}
 
-  {#if sortedRepos.length === 0}
+  <!-- アイテム一覧表示 -->
+  {#if totalFilteredCount === 0}
     <div class="empty-state geek-panel">
-      <Layers size={32} class="empty-icon" />
-      <p class="empty-title">該当するリポジトリがありません</p>
-      <p class="empty-sub">検索キーワードを変更するか、上部ヘッダーから [ローカルスキャン] または [GitHub取得] を実行してください。</p>
+      <Layers size={34} class="empty-icon" />
+      <p class="empty-title">表示対象がありません</p>
+      <p class="empty-sub">検索クエリやカテゴリフィルタを変更するか、新しいファイル・フォルダを追加してください。</p>
+      
+      <div class="empty-actions">
+        {#if onAddFolder}
+          <button class="btn btn-secondary" on:click={onAddFolder}>
+            <FolderPlus size={13} />
+            <span>+ フォルダを追加</span>
+          </button>
+        {/if}
+        {#if onAddFile}
+          <button class="btn btn-secondary" on:click={onAddFile}>
+            <FilePlus size={13} />
+            <span>+ ファイルを追加</span>
+          </button>
+        {/if}
+        {#if onScanLocal}
+          <button class="btn btn-secondary" on:click={onScanLocal}>
+            <FolderSearch size={13} />
+            <span>Gitローカルスキャン</span>
+          </button>
+        {/if}
+      </div>
     </div>
   {:else if viewMode === 'table'}
     <div class="repo-table-container geek-panel">
@@ -278,17 +441,14 @@
               <span>同期ステータス</span>
               {#if sortBy === 'needs-backup'}<span class="sort-arrow">▼</span>{/if}
             </th>
-            <th class="clickable-header" on:click={() => toggleSort('modified')}>
-              <span>Git状態</span>
-              {#if sortBy === 'modified'}<span class="sort-arrow">▼</span>{/if}
-            </th>
+            <th>種別</th>
             <th class="clickable-header" on:click={() => toggleSort('name-asc')}>
-              <span>リポジトリ</span>
+              <span>対象名</span>
               {#if sortBy === 'name-asc'}<span class="sort-arrow">▲</span>{:else if sortBy === 'name-desc'}<span class="sort-arrow">▼</span>{/if}
             </th>
-            <th>ソース</th>
-            <th>ローカルパス</th>
-            <th>ブランチ/SHA</th>
+            <th>カテゴリ / ソース</th>
+            <th>パス</th>
+            <th>詳細 / SHA</th>
             <th class="clickable-header" on:click={() => toggleSort('backup-desc')}>
               <span>最終バックアップ</span>
               {#if sortBy === 'backup-desc'}<span class="sort-arrow">▼</span>{:else if sortBy === 'backup-asc'}<span class="sort-arrow">▲</span>{/if}
@@ -297,11 +457,12 @@
           </tr>
         </thead>
         <tbody>
+          <!-- Git リポジトリ行 -->
           {#each sortedRepos as repo (repo.id)}
             <RepoTableRow 
               {repo}
-              selected={selectedIds.has(repo.id)}
-              onToggleSelect={toggleSelect}
+              selected={selectedRepoIds.has(repo.id)}
+              onToggleSelect={toggleSelectRepo}
               onBackup={onBackupSingle}
               onOpenExplorer={onOpenExplorer}
               {onOpenBackupExplorer}
@@ -311,22 +472,60 @@
               {activeStep}
             />
           {/each}
+
+          <!-- ファイル・フォルダ行 -->
+          {#each sortedTargets as target (target.id)}
+            <CustomTargetTableRow 
+              {target}
+              selected={selectedTargetIds.has(target.id)}
+              onToggleSelect={toggleSelectTarget}
+              onBackup={(t) => onBackupCustomTarget && onBackupCustomTarget(t)}
+              onOpenExplorer={onOpenExplorer}
+              {onOpenBackupExplorer}
+              onEdit={(t) => onEditCustomTarget && onEditCustomTarget(t)}
+              onDelete={(t) => onDeleteCustomTarget && onDeleteCustomTarget(t)}
+              {isBackingUp}
+              {isDriveConnected}
+              activeTargetName={activeRepoName}
+              {activeStep}
+            />
+          {/each}
         </tbody>
       </table>
     </div>
   {:else}
     <div class="repo-grid" class:dense={viewMode === 'compact'}>
+      <!-- Git リポジトリカード -->
       {#each sortedRepos as repo (repo.id)}
         <RepoCard 
           {repo}
-          selected={selectedIds.has(repo.id)}
-          onToggleSelect={toggleSelect}
+          selected={selectedRepoIds.has(repo.id)}
+          onToggleSelect={toggleSelectRepo}
           onBackup={onBackupSingle} 
           onOpenExplorer={onOpenExplorer}
           {onOpenBackupExplorer}
           {isBackingUp}
           {isDriveConnected}
           {activeRepoName}
+          {activeStep}
+          compact={viewMode === 'compact'}
+        />
+      {/each}
+
+      <!-- ファイル・フォルダカード -->
+      {#each sortedTargets as target (target.id)}
+        <CustomTargetCard 
+          {target}
+          selected={selectedTargetIds.has(target.id)}
+          onToggleSelect={toggleSelectTarget}
+          onBackup={(t) => onBackupCustomTarget && onBackupCustomTarget(t)}
+          onOpenExplorer={onOpenExplorer}
+          {onOpenBackupExplorer}
+          onEdit={(t) => onEditCustomTarget && onEditCustomTarget(t)}
+          onDelete={(t) => onDeleteCustomTarget && onDeleteCustomTarget(t)}
+          {isBackingUp}
+          {isDriveConnected}
+          activeTargetName={activeRepoName}
           {activeStep}
           compact={viewMode === 'compact'}
         />
@@ -362,7 +561,7 @@
     background: transparent;
     border: 1px solid transparent;
     color: var(--text-dim);
-    padding: 3px 8px;
+    padding: 4px 10px;
     border-radius: var(--radius-sm);
     font-size: 0.76rem;
     font-family: var(--font-mono);
@@ -381,6 +580,60 @@
     color: #ffffff;
     background: #1e293b;
     border-color: #3b82f6;
+    font-weight: 600;
+  }
+
+  .tab-item.needed-tab.active {
+    border-color: var(--accent-amber);
+    background: rgba(245, 158, 11, 0.12);
+    color: #fbbf24;
+  }
+
+  .categories-filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .filter-label {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-dim);
+    font-size: 0.72rem;
+    font-family: var(--font-mono);
+    white-space: nowrap;
+  }
+
+  .filter-chips {
+    display: flex;
+    gap: 4px;
+  }
+
+  .cat-chip {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    color: var(--text-dim);
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    font-size: 0.7rem;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: all 0.12s ease;
+    white-space: nowrap;
+  }
+
+  .cat-chip:hover {
+    color: var(--text-main);
+    border-color: var(--border-hover);
+  }
+
+  .cat-chip.active {
+    background: var(--bg-surface-elevated);
+    border-color: var(--accent-blue);
+    color: #60a5fa;
     font-weight: 600;
   }
 
@@ -483,6 +736,12 @@
     color: #38bdf8;
   }
 
+  .selection-detail {
+    color: var(--text-dim);
+    font-size: 0.72rem;
+    margin-left: 4px;
+  }
+
   .selection-actions {
     display: flex;
     align-items: center;
@@ -527,6 +786,15 @@
   .empty-sub {
     font-size: 0.78rem;
     color: var(--text-muted);
+    max-width: 480px;
+    margin-bottom: 12px;
+  }
+
+  .empty-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
   }
 
   .clickable-header {
@@ -555,4 +823,3 @@
     to { opacity: 1; transform: translateY(0); }
   }
 </style>
-

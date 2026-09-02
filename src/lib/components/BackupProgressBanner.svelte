@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { RefreshCw, CheckCircle, AlertCircle, MinusCircle, X } from 'lucide-svelte';
+  import { RefreshCw, CheckCircle, AlertCircle, MinusCircle, X, Zap } from 'lucide-svelte';
   import type { BackupProgressPayload } from '$lib/types';
 
   export let progress: BackupProgressPayload;
@@ -9,6 +9,14 @@
   $: percentage = progress.totalRepos > 0 
     ? Math.min(100, Math.round(((progress.isFinished ? progress.totalRepos : (progress.currentIndex - 0.5)) / progress.totalRepos) * 100))
     : 0;
+
+  function formatBytes(bytes: number): string {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  }
 </script>
 
 <div class="progress-banner geek-panel" class:finished={progress.isFinished}>
@@ -17,30 +25,31 @@
       {#if progress.isFinished}
         <CheckCircle size={16} class="text-success" />
         <span class="title">
-          {isBatch ? '一括バックアップ完了' : 'バックアップ完了'}
+          {isBatch ? '一括差分バックアップ完了' : '差分バックアップ完了'}
         </span>
       {:else}
         <RefreshCw size={16} class="spin text-cyan" />
         <span class="title">
-          {isBatch ? `一括バックアップ中 (${progress.currentIndex} / ${progress.totalRepos})` : 'バックアップ処理中'}
+          {isBatch ? `一括バックアップ中 (${progress.currentIndex} / ${progress.totalRepos})` : '差分バックアップ処理中'}
         </span>
       {/if}
     </div>
 
     <div class="header-right">
-      {#if isBatch || progress.isFinished}
-        <div class="stats-group">
-          {#if progress.successCount > 0}
-            <span class="stat-tag success"><CheckCircle size={11} /> {progress.successCount} 成功</span>
-          {/if}
-          {#if progress.skippedCount > 0}
-            <span class="stat-tag skip"><MinusCircle size={11} /> {progress.skippedCount} スキップ</span>
-          {/if}
-          {#if progress.failedCount > 0}
-            <span class="stat-tag error"><AlertCircle size={11} /> {progress.failedCount} 失敗</span>
-          {/if}
-        </div>
-      {/if}
+      <div class="stats-group">
+        {#if progress.successCount > 0}
+          <span class="stat-tag success"><CheckCircle size={11} /> {progress.successCount} 完了</span>
+        {/if}
+        {#if progress.filesSkipped && progress.filesSkipped > 0}
+          <span class="stat-tag skip" title="メタデータ一致によりディスク書込I/Oゼロでスキップ"><Zap size={11} /> {progress.filesSkipped}件 I/O節約</span>
+        {/if}
+        {#if progress.bytesTransferred && progress.bytesTransferred > 0}
+          <span class="stat-tag bytes" title="差分転送量">{formatBytes(progress.bytesTransferred)}</span>
+        {/if}
+        {#if progress.failedCount > 0}
+          <span class="stat-tag error"><AlertCircle size={11} /> {progress.failedCount} 失敗</span>
+        {/if}
+      </div>
 
       {#if progress.isFinished}
         <button class="close-btn" on:click={onClose} title="閉じる">
@@ -131,6 +140,12 @@
     background: rgba(148, 163, 184, 0.15);
     color: #94a3b8;
     border: 1px solid rgba(148, 163, 184, 0.3);
+  }
+
+  .stat-tag.bytes {
+    background: rgba(6, 182, 212, 0.15);
+    color: #38bdf8;
+    border: 1px solid rgba(6, 182, 212, 0.3);
   }
 
   .stat-tag.error {

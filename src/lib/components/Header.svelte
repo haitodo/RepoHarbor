@@ -5,14 +5,18 @@
     Settings, 
     FileText, 
     Search,
-    RefreshCw,
+    RefreshCw, 
     Terminal,
     HardDrive,
-    AlertTriangle
+    AlertTriangle,
+    FolderPlus,
+    FilePlus,
+    Layers
   } from 'lucide-svelte';
-  import type { MatchedRepo } from '$lib/types';
+  import type { MatchedRepo, CustomBackupTarget } from '$lib/types';
 
   export let repos: MatchedRepo[] = [];
+  export let customTargets: CustomBackupTarget[] = [];
   export let searchQuery: string = '';
   export let backupDestination: string = '';
   export let isScanning: boolean = false;
@@ -25,11 +29,13 @@
   export let onOpenSettings: () => void;
   export let onOpenLogs: () => void;
   export let onOpenExplorer: ((path: string) => void) | undefined = undefined;
+  export let onAddFolder: () => void;
+  export let onAddFile: () => void;
 
-  $: totalCount = repos.length;
-  $: backupNeededCount = repos.filter(r => r.needsBackup).length;
-  $: modifiedCount = repos.filter(r => r.localGitStatus && r.localGitStatus !== 'Clean').length;
-  $: remoteOnlyCount = repos.filter(r => r.source === 'GitHub').length;
+  $: totalItems = repos.length + customTargets.length;
+  $: gitNeedsBackup = repos.filter(r => r.needsBackup).length;
+  $: targetNeedsBackup = customTargets.filter(t => t.enabled && t.needsBackup).length;
+  $: totalNeedsBackup = gitNeedsBackup + targetNeedsBackup;
 </script>
 
 <header class="header geek-panel">
@@ -40,9 +46,10 @@
     <div class="brand-text">
       <div class="title-row">
         <h1>RepoHarbor</h1>
-        <span class="version-tag">v1.0.0</span>
+        <span class="version-tag">v1.1.0</span>
+        <span class="allinone-tag">All in One</span>
       </div>
-      <span class="subtitle">Gitミラー & ローカルバックアップ管理</span>
+      <span class="subtitle">Gitリポジトリ ＆ ファイル・フォルダ 差分バックアップ</span>
     </div>
   </div>
 
@@ -74,52 +81,63 @@
     <Search size={13} class="search-icon" />
     <input 
       type="text" 
-      placeholder="リポジトリを検索 (名前, パス)..." 
+      placeholder="対象を検索 (名前, パス, カテゴリ)..." 
       bind:value={searchQuery}
     />
   </div>
 
   <div class="stats-summary">
-    <div class="stat-pill" title="総リポジトリ数">
+    <div class="stat-pill" title="総バックアップ登録数">
       <span class="stat-label">全件</span>
-      <span class="stat-val">{totalCount}</span>
+      <span class="stat-val">{totalItems}</span>
     </div>
-    <div class="stat-pill needed" title="要バックアップ">
-      <span class="stat-label">要バックアップ</span>
-      <span class="stat-val">{backupNeededCount}</span>
+    <div class="stat-pill needed" title="要差分バックアップ">
+      <span class="stat-label">要保存</span>
+      <span class="stat-val">{totalNeedsBackup}</span>
     </div>
-    <div class="stat-pill modified" title="未コミット変更有">
-      <span class="stat-label">未コミット</span>
-      <span class="stat-val">{modifiedCount}</span>
+    <div class="stat-pill git" title="Gitリポジトリ">
+      <span class="stat-label">Git</span>
+      <span class="stat-val">{repos.length}</span>
     </div>
-    <div class="stat-pill remote" title="GitHubのみ">
-      <span class="stat-label">GitHubのみ</span>
-      <span class="stat-val">{remoteOnlyCount}</span>
+    <div class="stat-pill files" title="登録ファイル・フォルダ">
+      <span class="stat-label">Files</span>
+      <span class="stat-val">{customTargets.length}</span>
     </div>
   </div>
 
   <div class="actions">
-    <button class="btn btn-secondary" on:click={onScanLocal} disabled={isScanning || isBackingUp}>
+    <!-- 新規ターゲット追加ボタン群 -->
+    <button class="btn btn-secondary btn-add" on:click={onAddFolder} title="フォルダをバックアップ対象に追加">
+      <FolderPlus size={13} />
+      <span>+ フォルダ</span>
+    </button>
+
+    <button class="btn btn-secondary btn-add" on:click={onAddFile} title="ファイルをバックアップ対象に追加">
+      <FilePlus size={13} />
+      <span>+ ファイル</span>
+    </button>
+
+    <button class="btn btn-secondary" on:click={onScanLocal} disabled={isScanning || isBackingUp} title="ローカルGitリポジトリを再探査">
       {#if isScanning}
         <RefreshCw size={13} class="spin" />
       {:else}
         <FolderSearch size={13} />
       {/if}
-      <span>ローカルスキャン</span>
+      <span>スキャン</span>
     </button>
 
-    <button class="btn btn-secondary" on:click={onFetchGithub} disabled={isScanning || isBackingUp}>
+    <button class="btn btn-secondary" on:click={onFetchGithub} disabled={isScanning || isBackingUp} title="GitHubからリポジトリ一覧を取得">
       <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>
-      <span>GitHub取得</span>
+      <span>GitHub</span>
     </button>
 
-    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || backupNeededCount === 0 || !isDriveConnected} title={!isDriveConnected ? "保存先ドライブが未接続です" : "一括バックアップを実行"}>
+    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || totalNeedsBackup === 0 || !isDriveConnected} title={!isDriveConnected ? "保存先ドライブが未接続です" : "要バックアップの全対象を一括差分保存"}>
       {#if isBackingUp}
         <RefreshCw size={13} class="spin" />
-        <span>バックアップ中...</span>
+        <span>差分保存中...</span>
       {:else}
         <ArchiveRestore size={13} />
-        <span>一括バックアップ ({backupNeededCount})</span>
+        <span>一括差分保存 ({totalNeedsBackup})</span>
       {/if}
     </button>
 
@@ -193,6 +211,17 @@
     border: 1px solid var(--border-color);
     border-radius: 3px;
     color: var(--text-muted);
+  }
+
+  .allinone-tag {
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    padding: 1px 5px;
+    background: rgba(35, 197, 94, 0.12);
+    border: 1px solid rgba(35, 197, 94, 0.35);
+    border-radius: 3px;
+    color: #4ade80;
+    font-weight: 600;
   }
 
   .subtitle {
@@ -329,13 +358,23 @@
   }
 
   .needed .stat-val { color: var(--accent-purple); }
-  .modified .stat-val { color: var(--accent-amber); }
-  .remote .stat-val { color: var(--accent-blue); }
+  .git .stat-val { color: #38bdf8; }
+  .files .stat-val { color: #a78bfa; }
 
   .actions {
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+
+  .btn-add {
+    color: #38bdf8;
+    border-color: rgba(56, 189, 248, 0.3);
+  }
+
+  .btn-add:hover:not(:disabled) {
+    border-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.1);
   }
 
   :global(.spin) {

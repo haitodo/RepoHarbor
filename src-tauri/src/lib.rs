@@ -27,7 +27,11 @@ pub fn run() {
             open_external_url,
             read_recent_logs,
             select_folder,
-            check_path_exists
+            select_file,
+            check_path_exists,
+            backup_single_custom_target,
+            backup_custom_targets_batch,
+            check_custom_targets_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

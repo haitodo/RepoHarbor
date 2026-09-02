@@ -1,3 +1,22 @@
+export interface CustomBackupTarget {
+    id: string;
+    name: string;
+    path: string;
+    isDirectory: boolean;
+    category: string;
+    description?: string;
+    enabled: boolean;
+    customExcludes: string[];
+    lastBackup?: string;
+    lastStatus?: string;
+    lastCopiedFiles: number;
+    lastTotalFiles: number;
+    lastBytesCopied: number;
+    needsBackup: boolean;
+    backupPath?: string;
+    customDestination?: string | null;
+}
+
 export interface AppConfig {
     scanPaths: string[];
     backupDestination: string;
@@ -7,6 +26,7 @@ export interface AppConfig {
     customExcludePatterns: string[];
     // 表示形式の選択肢 ('grid' | 'compact' | 'table')
     viewMode?: 'grid' | 'compact' | 'table';
+    customTargets?: CustomBackupTarget[];
 }
 
 export interface LocalRepo {
@@ -80,6 +100,10 @@ export interface BackupResult {
     sourceFilesCopied: number;
     bundleCreated: boolean;
     timestamp: string;
+    targetType?: string; // "GitRepo" | "CustomTarget"
+    filesChecked?: number;
+    filesSkipped?: number;
+    bytesTransferred?: number;
 }
 
 export interface BackupProgressPayload {
@@ -91,5 +115,18 @@ export interface BackupProgressPayload {
     successCount: number;
     failedCount: number;
     skippedCount: number;
+    filesChecked?: number;
+    filesSkipped?: number;
+    filesCopied?: number;
+    bytesTransferred?: number;
 }
+
+export const PRESET_CATEGORIES = [
+    { id: 'Git', label: 'Gitリポジトリ' },
+    { id: 'Documents', label: 'ドキュメント' },
+    { id: 'Configs', label: '設定・環境' },
+    { id: 'Projects', label: 'プロジェクト' },
+    { id: 'Media', label: 'メディア' },
+    { id: 'Other', label: 'その他' },
+];
 

@@ -5,6 +5,48 @@ fn default_view_mode() -> String {
     "grid".to_string()
 }
 
+fn default_category() -> String {
+    "Documents".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// ユーザーが登録した任意のファイル・フォルダのバックアップ対象
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomBackupTarget {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub is_directory: bool,
+    #[serde(default = "default_category")]
+    pub category: String, // "Documents", "Configs", "Projects", "Media", "Other", etc.
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub custom_excludes: Vec<String>,
+    #[serde(default)]
+    pub last_backup: Option<String>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub last_copied_files: usize,
+    #[serde(default)]
+    pub last_total_files: usize,
+    #[serde(default)]
+    pub last_bytes_copied: u64,
+    #[serde(default)]
+    pub needs_backup: bool,
+    #[serde(default)]
+    pub backup_path: Option<String>,
+    #[serde(default)]
+    pub custom_destination: Option<String>,
+}
+
 /// アプリケーション全体の共有設定
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +66,9 @@ pub struct AppConfig {
     /// 前回選択した表示モード (grid | compact | table)
     #[serde(default = "default_view_mode")]
     pub view_mode: String,
+    /// 登録済みのカスタムファイル・フォルダ対象一覧
+    #[serde(default)]
+    pub custom_targets: Vec<CustomBackupTarget>,
 }
 
 impl Default for AppConfig {
@@ -54,6 +99,7 @@ impl Default for AppConfig {
                 "*.tmp".to_string(),
             ],
             view_mode: default_view_mode(),
+            custom_targets: Vec::new(),
         }
     }
 }
@@ -153,7 +199,7 @@ pub struct BackupStateEntry {
 pub type BackupStateMap = HashMap<String, BackupStateEntry>;
 
 /// バックアップ実行結果のサマリー
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupResult {
     pub repo_name: String,
@@ -163,10 +209,18 @@ pub struct BackupResult {
     pub source_files_copied: usize,
     pub bundle_created: bool,
     pub timestamp: String,
+    #[serde(default)]
+    pub target_type: String, // "GitRepo" | "CustomTarget"
+    #[serde(default)]
+    pub files_checked: usize,
+    #[serde(default)]
+    pub files_skipped: usize,
+    #[serde(default)]
+    pub bytes_transferred: u64,
 }
 
 /// バックアップ進行状況通知用データ構造
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupProgressPayload {
     pub current_repo: String,
@@ -177,6 +231,14 @@ pub struct BackupProgressPayload {
     pub success_count: usize,
     pub failed_count: usize,
     pub skipped_count: usize,
+    #[serde(default)]
+    pub files_checked: usize,
+    #[serde(default)]
+    pub files_skipped: usize,
+    #[serde(default)]
+    pub files_copied: usize,
+    #[serde(default)]
+    pub bytes_transferred: u64,
 }
 
 

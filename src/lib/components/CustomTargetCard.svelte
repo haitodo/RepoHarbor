@@ -1,0 +1,454 @@
+<script lang="ts">
+  import { 
+    Folder, 
+    File, 
+    Clock, 
+    Play, 
+    RefreshCw, 
+    Tag, 
+    Edit2, 
+    Trash2, 
+    FolderOpen, 
+    HardDrive,
+    Database
+  } from 'lucide-svelte';
+  import type { CustomBackupTarget } from '$lib/types';
+
+  export let target: CustomBackupTarget;
+  export let onBackup: (target: CustomBackupTarget) => void;
+  export let onOpenExplorer: (path: string) => void;
+  export let onOpenBackupExplorer: ((path: string) => void) | undefined = undefined;
+  export let onEdit: (target: CustomBackupTarget) => void;
+  export let onDelete: (target: CustomBackupTarget) => void;
+  export let selected: boolean = false;
+  export let onToggleSelect: ((target: CustomBackupTarget) => void) | undefined = undefined;
+  export let isBackingUp: boolean = false;
+  export let isDriveConnected: boolean = true;
+  export let activeTargetName: string | null = null;
+  export let activeStep: string | null = null;
+  export let compact: boolean = false;
+
+  $: isCurrentProcessing = activeTargetName === target.name;
+
+  function formatBytes(bytes: number): string {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  }
+
+  function getCategoryColor(cat: string): string {
+    switch (cat) {
+      case 'Documents': return 'cat-blue';
+      case 'Configs': return 'cat-amber';
+      case 'Projects': return 'cat-cyan';
+      case 'Media': return 'cat-purple';
+      default: return 'cat-gray';
+    }
+  }
+
+  function getCategoryLabel(cat: string): string {
+    switch (cat) {
+      case 'Documents': return 'ドキュメント';
+      case 'Configs': return '設定・環境';
+      case 'Projects': return 'プロジェクト';
+      case 'Media': return 'メディア';
+      case 'Other': return 'その他';
+      default: return cat;
+    }
+  }
+</script>
+
+<div 
+  class="target-card geek-panel" 
+  class:compact 
+  class:needs-backup={target.needsBackup} 
+  class:processing={isCurrentProcessing} 
+  class:selected
+  class:disabled={!target.enabled}
+>
+  <div class="card-header">
+    <div class="target-title">
+      <input 
+        type="checkbox" 
+        class="target-checkbox"
+        checked={selected}
+        on:change={() => onToggleSelect && onToggleSelect(target)}
+        title="選択"
+      />
+      {#if target.isDirectory}
+        <Folder size={15} class="type-icon folder" />
+      {:else}
+        <File size={15} class="type-icon file" />
+      {/if}
+      <h3 class="name" title={target.name}>{target.name}</h3>
+    </div>
+
+    <div class="badges">
+      {#if isCurrentProcessing}
+        <span class="badge badge-processing">
+          <RefreshCw size={10} class="spin" />
+          {activeStep || 'バックアップ中...'}
+        </span>
+      {:else if !target.enabled}
+        <span class="badge badge-disabled">無効</span>
+      {:else if target.needsBackup}
+        <span class="badge badge-backup-needed">要差分バックアップ</span>
+      {:else}
+        <span class="badge badge-clean">同期済み</span>
+      {/if}
+
+      {#if target.customDestination}
+        <span class="badge badge-custom-dest" title={`個別保存先: ${target.customDestination}`}>
+          <FolderOpen size={9} />
+          <span>個別保存</span>
+        </span>
+      {/if}
+
+      <span class="category-pill {getCategoryColor(target.category)}" title="カテゴリ">
+        <Tag size={9} />
+        <span>{getCategoryLabel(target.category)}</span>
+      </span>
+    </div>
+  </div>
+
+  <div class="card-body">
+    <div class="meta-row" title={target.path}>
+      <span class="path-text">{target.path}</span>
+    </div>
+
+    {#if target.description}
+      <p class="description-text">{target.description}</p>
+    {/if}
+
+    <div class="meta-details">
+      {#if target.isDirectory}
+        <div class="detail-item" title="総検査ファイル数 / 転送サイズ">
+          <Database size={10} />
+          <span>{target.lastTotalFiles > 0 ? `${target.lastTotalFiles}件 (${formatBytes(target.lastBytesCopied)})` : '未スキャン'}</span>
+        </div>
+      {:else}
+        <div class="detail-item" title="単一ファイル">
+          <File size={10} />
+          <span>単一ファイル</span>
+        </div>
+      {/if}
+
+      <div class="detail-item" title="最終バックアップ日時">
+        <Clock size={10} />
+        <span class="date">
+          {target.lastBackup ? new Date(target.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '未保存'}
+        </span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card-actions">
+    <div class="actions-left">
+      <button 
+        class="btn-icon-sub" 
+        on:click={() => onEdit(target)} 
+        title="設定を編集"
+      >
+        <Edit2 size={12} />
+      </button>
+      <button 
+        class="btn-icon-sub danger" 
+        on:click={() => onDelete(target)} 
+        title="バックアップ対象から削除"
+      >
+        <Trash2 size={12} />
+      </button>
+    </div>
+
+    <div class="actions-right">
+      <button 
+        class="btn btn-secondary btn-sm" 
+        on:click={() => onOpenExplorer(target.path)} 
+        title="元の作業フォルダ/ファイルを開く"
+      >
+        <FolderOpen size={11} />
+        <span>開く</span>
+      </button>
+
+      {#if target.backupPath || target.customDestination}
+        <button 
+          class="btn btn-secondary btn-sm" 
+          on:click={() => {
+            const p = target.backupPath || target.customDestination;
+            if (p && onOpenBackupExplorer) onOpenBackupExplorer(p);
+          }} 
+          title={`バックアップ先を開く: ${target.backupPath || target.customDestination}`}
+        >
+          <HardDrive size={11} />
+          <span>保存先</span>
+        </button>
+      {/if}
+
+      <button 
+        class="btn btn-sm {target.needsBackup ? 'btn-accent' : 'btn-secondary'}"
+        on:click={() => onBackup(target)}
+        disabled={isBackingUp || (!target.customDestination && !isDriveConnected)}
+        title={(!target.customDestination && !isDriveConnected) ? "共通保存先ドライブが未接続です" : (target.needsBackup ? "差分バックアップを実行" : "最新状態（クリックで再差分検査）")}
+      >
+        <Play size={11} />
+        <span>差分保存</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<style>
+  :global(.badge-custom-dest) {
+    background: rgba(16, 185, 129, 0.12) !important;
+    border: 1px solid rgba(16, 185, 129, 0.35) !important;
+    color: #34d399 !important;
+    font-size: 0.65rem !important;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 5px;
+    border-radius: var(--radius-sm);
+  }
+  .target-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 10px 12px;
+    position: relative;
+    background: var(--bg-surface);
+    transition: all 0.12s ease;
+  }
+
+  .target-card.selected {
+    border-color: var(--accent-blue);
+    background: rgba(59, 130, 246, 0.04);
+  }
+
+  .target-card.disabled {
+    opacity: 0.6;
+  }
+
+  .target-checkbox {
+    cursor: pointer;
+    accent-color: #2563eb;
+    margin-right: 3px;
+    flex-shrink: 0;
+  }
+
+  .target-card.compact {
+    padding: 8px 10px;
+  }
+
+  .target-card.needs-backup {
+    border-left: 3px solid var(--accent-amber);
+  }
+
+  .card-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+
+  .compact .card-header {
+    margin-bottom: 6px;
+  }
+
+  .target-title {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    overflow: hidden;
+  }
+
+  :global(.type-icon.folder) {
+    color: #38bdf8;
+    flex-shrink: 0;
+  }
+
+  :global(.type-icon.file) {
+    color: #a78bfa;
+    flex-shrink: 0;
+  }
+
+  .name {
+    font-family: var(--font-mono);
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--text-main);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .compact .name {
+    font-size: 0.82rem;
+  }
+
+  .badges {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .badge-disabled {
+    background: rgba(100, 116, 139, 0.15);
+    color: #94a3b8;
+    border: 1px solid rgba(100, 116, 139, 0.3);
+  }
+
+  .category-pill {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    padding: 1px 5px;
+    border-radius: var(--radius-sm);
+    white-space: nowrap;
+  }
+
+  .cat-blue {
+    background: rgba(59, 130, 246, 0.12);
+    border: 1px solid rgba(59, 130, 246, 0.3);
+    color: #60a5fa;
+  }
+
+  .cat-amber {
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    color: #fbbf24;
+  }
+
+  .cat-cyan {
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(6, 182, 212, 0.3);
+    color: #38bdf8;
+  }
+
+  .cat-purple {
+    background: rgba(168, 85, 247, 0.12);
+    border: 1px solid rgba(168, 85, 247, 0.3);
+    color: #c084fc;
+  }
+
+  .cat-gray {
+    background: rgba(148, 163, 184, 0.1);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: #cbd5e1;
+  }
+
+  .card-body {
+    margin-bottom: 8px;
+  }
+
+  .compact .card-body {
+    margin-bottom: 6px;
+  }
+
+  .meta-row {
+    margin-bottom: 4px;
+  }
+
+  .path-text {
+    font-size: 0.74rem;
+    font-family: var(--font-mono);
+    color: #38bdf8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: block;
+  }
+
+  .compact .path-text {
+    font-size: 0.7rem;
+  }
+
+  .description-text {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .meta-details {
+    display: flex;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-dim);
+  }
+
+  .detail-item {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .card-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid var(--border-color);
+    padding-top: 6px;
+  }
+
+  .actions-left {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .actions-right {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .btn-icon-sub {
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 3px;
+    border-radius: var(--radius-sm);
+    color: var(--text-dim);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+  }
+
+  .btn-icon-sub:hover {
+    color: var(--text-main);
+    background: var(--bg-surface-elevated);
+    border-color: var(--border-color);
+  }
+
+  .btn-icon-sub.danger:hover {
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.3);
+  }
+
+  .target-card.processing {
+    border-color: var(--accent-cyan);
+    box-shadow: 0 0 10px rgba(56, 189, 248, 0.2);
+  }
+
+  :global(.badge-processing) {
+    background: rgba(56, 189, 248, 0.15) !important;
+    color: #38bdf8 !important;
+    border: 1px solid rgba(56, 189, 248, 0.4) !important;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .btn-sm {
+    padding: 3px 6px;
+    font-size: 0.72rem;
+  }
+</style>
