@@ -14,30 +14,43 @@ fn write_atomic(path: &std::path::Path, content: &str) -> Result<(), String> {
         .as_nanos();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temp = parent.join(format!(".{name}.{nonce}.tmp"));
-    let result = (|| {
+
+    let write_res = (|| {
         let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
         std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
-        let old = parent.join(format!(".{name}.{nonce}.old"));
-        let had_old = path.exists();
-        if had_old {
-            fs::rename(path, &old).map_err(|e| e.to_string())?;
-        }
-        if let Err(error) = fs::rename(&temp, path) {
-            if had_old {
-                let _ = fs::rename(&old, path);
-            }
-            return Err(error.to_string());
-        }
-        if had_old {
-            let _ = fs::remove_file(old);
-        }
+        drop(file); // Windowsではリネーム前に必ずファイルハンドルをクローズする必要がある
         Ok(())
     })();
-    if result.is_err() {
+
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&temp);
+        return Err(e);
     }
-    result
+
+    let old = parent.join(format!(".{name}.{nonce}.old"));
+    let had_old = path.exists();
+
+    if had_old {
+        if let Err(e) = fs::rename(path, &old) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("既存ファイルの一時退避に失敗: {}", e));
+        }
+    }
+
+    if let Err(e) = fs::rename(&temp, path) {
+        if had_old {
+            let _ = fs::rename(&old, path);
+        }
+        let _ = fs::remove_file(&temp);
+        return Err(format!("一時ファイルのリネームに失敗: {}", e));
+    }
+
+    if had_old {
+        let _ = fs::remove_file(old);
+    }
+
+    Ok(())
 }
 
 /// 設定ファイルの保存場所を取得
@@ -121,4 +134,27 @@ pub fn save_local_cache(app_handle: &tauri::AppHandle, repos: &[LocalRepo]) -> R
         .map_err(|e| format!("キャッシュファイルの書き込みエラー ({}): {}", path.display(), e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_atomic_create_and_overwrite() {
+        let temp_dir = std::env::temp_dir().join("repoharbor_atomic_test");
+        let _ = fs::create_dir_all(&temp_dir);
+        let test_file = temp_dir.join("test_config.json");
+
+        // 1回目 (新規作成)
+        assert!(write_atomic(&test_file, "{\"first\": 1}").is_ok());
+        assert_eq!(fs::read_to_string(&test_file).unwrap(), "{\"first\": 1}");
+
+        // 2回目 (既存ファイルの上書き)
+        assert!(write_atomic(&test_file, "{\"second\": 2}").is_ok());
+        assert_eq!(fs::read_to_string(&test_file).unwrap(), "{\"second\": 2}");
+
+        let _ = fs::remove_file(&test_file);
+        let _ = fs::remove_dir(&temp_dir);
+    }
 }

@@ -130,9 +130,14 @@
   }
 
   async function saveSettings(newConfig: AppConfig) {
+    const mergedConfig: AppConfig = {
+      ...newConfig,
+      customTargets: customTargets.length > 0 ? customTargets : (config.customTargets || []),
+      viewMode: config.viewMode || 'grid'
+    };
     try {
-      await invoke('save_app_config', { config: newConfig });
-      config = newConfig;
+      await invoke('save_app_config', { config: mergedConfig });
+      config = mergedConfig;
       showToast('設定を保存しました。', 'success');
       await checkDriveConnected();
       await rematch();
@@ -595,23 +600,27 @@
     </div>
   {/if}
 
-  <TargetEditModal 
-    isOpen={isTargetEditOpen}
-    target={editingTarget}
-    defaultType={defaultTargetType}
-    globalBackupDest={config.backupDestination}
-    userCategories={config.userCategories || []}
-    onUpdateCategories={handleUpdateUserCategories}
-    onClose={() => isTargetEditOpen = false}
-    onSave={handleSaveCustomTarget}
-  />
+  {#if isTargetEditOpen}
+    <TargetEditModal 
+      isOpen={isTargetEditOpen}
+      target={editingTarget}
+      defaultType={defaultTargetType}
+      globalBackupDest={config.backupDestination}
+      userCategories={config.userCategories || []}
+      onUpdateCategories={handleUpdateUserCategories}
+      onClose={() => isTargetEditOpen = false}
+      onSave={handleSaveCustomTarget}
+    />
+  {/if}
 
-  <SettingsModal 
-    {config}
-    isOpen={isSettingsOpen}
-    onClose={() => isSettingsOpen = false}
-    onSave={saveSettings}
-  />
+  {#if isSettingsOpen}
+    <SettingsModal 
+      {config}
+      isOpen={isSettingsOpen}
+      onClose={() => isSettingsOpen = false}
+      onSave={saveSettings}
+    />
+  {/if}
 
   <LogViewerModal 
     {logs}

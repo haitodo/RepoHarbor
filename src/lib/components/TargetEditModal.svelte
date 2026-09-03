@@ -23,6 +23,8 @@
   let newExcludeInput: string = '';
   let useCustomDestination: boolean = false;
   let customDestination: string = '';
+  let lastOpen: boolean = false;
+  let lastTargetId: string | null | undefined = undefined;
 
   function normalizeCategory(cat: string): string {
     switch (cat) {
@@ -42,7 +44,7 @@
     ...(target?.category ? [normalizeCategory(target.category)] : [])
   ]));
 
-  $: if (isOpen) {
+  function initForm() {
     if (target) {
       isDirectory = target.isDirectory;
       name = target.name;
@@ -65,6 +67,16 @@
       customDestination = '';
     }
     newCategoryInput = '';
+  }
+
+  // モーダルが開かれたとき、または編集対象ターゲットが切り替わったときにフォームを同期・初期化
+  $: if (isOpen && (!lastOpen || target?.id !== lastTargetId)) {
+    lastOpen = true;
+    lastTargetId = target?.id;
+    initForm();
+  } else if (!isOpen) {
+    lastOpen = false;
+    lastTargetId = undefined;
   }
 
   function addNewCategory() {

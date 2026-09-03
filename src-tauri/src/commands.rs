@@ -406,8 +406,18 @@ pub fn read_recent_logs(backup_dest: String) -> Result<Vec<String>, String> {
 pub fn select_folder(default_path: Option<String>) -> Option<String> {
     let mut dialog = rfd::FileDialog::new();
     if let Some(ref p) = default_path {
-        if !p.trim().is_empty() {
-            dialog = dialog.set_directory(p);
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let mut curr = Path::new(trimmed);
+            while !curr.exists() {
+                match curr.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => curr = parent,
+                    _ => break,
+                }
+            }
+            if curr.exists() {
+                dialog = dialog.set_directory(curr);
+            }
         }
     }
     let res = dialog.pick_folder();
@@ -427,14 +437,22 @@ pub fn check_path_exists(path: String) -> bool {
 pub fn select_file(default_path: Option<String>) -> Option<String> {
     let mut dialog = rfd::FileDialog::new();
     if let Some(ref p) = default_path {
-        if !p.trim().is_empty() {
-            let path_obj = Path::new(p);
-            if path_obj.is_file() {
-                if let Some(parent) = path_obj.parent() {
-                    dialog = dialog.set_directory(parent);
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let mut curr = Path::new(trimmed);
+            if curr.is_file() {
+                if let Some(parent) = curr.parent() {
+                    curr = parent;
                 }
-            } else if path_obj.is_dir() {
-                dialog = dialog.set_directory(path_obj);
+            }
+            while !curr.exists() {
+                match curr.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => curr = parent,
+                    _ => break,
+                }
+            }
+            if curr.exists() {
+                dialog = dialog.set_directory(curr);
             }
         }
     }
@@ -510,12 +528,14 @@ pub async fn backup_single_custom_target(
             },
         );
 
-        // AppConfig 内の対象ターゲットを更新して保存
+        // AppConfig 内の対象ターゲットを更新して保存 (存在しない場合は末尾に追加)
         let mut cfg = config::load_config(&app_handle);
         if let Some(pos) = cfg.custom_targets.iter().position(|t| t.id == target.id) {
             cfg.custom_targets[pos] = target.clone();
-            let _ = config::save_config(&app_handle, &cfg);
+        } else {
+            cfg.custom_targets.push(target.clone());
         }
+        let _ = config::save_config(&app_handle, &cfg);
 
         let (s_count, f_count, sk_count) = if result.skipped {
             (0, 0, 1)
@@ -646,11 +666,13 @@ pub async fn backup_custom_targets_batch(
             updated_targets.push(target);
         }
 
-        // 設定内のターゲット情報を更新
+        // 設定内のターゲット情報を更新 (存在しない場合は末尾に追加)
         let mut cfg = config::load_config(&app_handle);
         for ut in updated_targets {
             if let Some(pos) = cfg.custom_targets.iter().position(|t| t.id == ut.id) {
                 cfg.custom_targets[pos] = ut;
+            } else {
+                cfg.custom_targets.push(ut);
             }
         }
         let _ = config::save_config(&app_handle, &cfg);

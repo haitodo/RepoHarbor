@@ -395,30 +395,44 @@
   <!-- アイテム一覧表示 -->
   {#if totalFilteredCount === 0}
     <div class="empty-state geek-panel">
-      <Layers size={34} class="empty-icon" />
-      <p class="empty-title">表示対象がありません</p>
-      <p class="empty-sub">検索クエリやカテゴリフィルタを変更するか、新しいファイル・フォルダを追加してください。</p>
-      
-      <div class="empty-actions">
-        {#if onAddFolder}
-          <button class="btn btn-secondary" on:click={onAddFolder}>
-            <FolderPlus size={13} />
-            <span>+ フォルダを追加</span>
+      {#if activeTab === 'needed'}
+        <CheckCircle2 size={34} class="empty-icon" style="color: var(--accent-green);" />
+        <p class="empty-title">全アイテムが最新状態（同期済み）です！</p>
+        <p class="empty-sub">現在差分保存が必要な対象はありません。同期が完了したアイテムは「すべて」や「ファイル・フォルダ」タブから確認・管理できます。</p>
+        <div class="empty-actions">
+          <button class="btn btn-primary" on:click={() => activeTab = 'all'}>
+            <span>「すべて」一覧を表示</span>
           </button>
-        {/if}
-        {#if onAddFile}
-          <button class="btn btn-secondary" on:click={onAddFile}>
-            <FilePlus size={13} />
-            <span>+ ファイルを追加</span>
+          <button class="btn btn-secondary" on:click={() => activeTab = 'custom'}>
+            <span>ファイル・フォルダ一覧を表示</span>
           </button>
-        {/if}
-        {#if onScanLocal}
-          <button class="btn btn-secondary" on:click={onScanLocal}>
-            <FolderSearch size={13} />
-            <span>Gitローカルスキャン</span>
-          </button>
-        {/if}
-      </div>
+        </div>
+      {:else}
+        <Layers size={34} class="empty-icon" />
+        <p class="empty-title">表示対象がありません</p>
+        <p class="empty-sub">検索クエリやカテゴリフィルタを変更するか、新しいファイル・フォルダを追加してください。</p>
+        
+        <div class="empty-actions">
+          {#if onAddFolder}
+            <button class="btn btn-secondary" on:click={onAddFolder}>
+              <FolderPlus size={13} />
+              <span>+ フォルダを追加</span>
+            </button>
+          {/if}
+          {#if onAddFile}
+            <button class="btn btn-secondary" on:click={onAddFile}>
+              <FilePlus size={13} />
+              <span>+ ファイルを追加</span>
+            </button>
+          {/if}
+          {#if onScanLocal}
+            <button class="btn btn-secondary" on:click={onScanLocal}>
+              <FolderSearch size={13} />
+              <span>Gitローカルスキャン</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
     </div>
   {:else if viewMode === 'table'}
     <div class="repo-table-container geek-panel">

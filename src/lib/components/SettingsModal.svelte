@@ -15,20 +15,34 @@
   let newCategoryInput: string = '';
   let showTokenGuide: boolean = false;
 
+  let lastOpen: boolean = false;
+
   async function openGitHubTokenPage() {
     await openGithubUrl('https://github.com/settings/tokens/new?description=RepoHarbor&scopes=repo');
   }
 
-  $: if (isOpen) {
-    localConfig = JSON.parse(JSON.stringify(config));
-    if (!localConfig.userCategories || localConfig.userCategories.length === 0) {
-      localConfig.userCategories = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
+  function refreshLocalConfig() {
+    const cloned = JSON.parse(JSON.stringify(config));
+    if (!cloned.userCategories || cloned.userCategories.length === 0) {
+      cloned.userCategories = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
     }
+    localConfig = cloned;
+  }
+
+  $: if (isOpen && !lastOpen) {
+    lastOpen = true;
+    refreshLocalConfig();
+  } else if (!isOpen) {
+    lastOpen = false;
   }
 
   function addScanPath() {
-    if (newPathInput.trim() && !localConfig.scanPaths.includes(newPathInput.trim())) {
-      localConfig.scanPaths = [...localConfig.scanPaths, newPathInput.trim()];
+    const trimmed = newPathInput.trim();
+    if (trimmed && !localConfig.scanPaths.includes(trimmed)) {
+      localConfig = {
+        ...localConfig,
+        scanPaths: [...localConfig.scanPaths, trimmed]
+      };
       newPathInput = '';
     }
   }
@@ -37,7 +51,10 @@
     try {
       const selected = await invoke<string | null>('select_folder', { defaultPath: newPathInput || null });
       if (selected && !localConfig.scanPaths.includes(selected)) {
-        localConfig.scanPaths = [...localConfig.scanPaths, selected];
+        localConfig = {
+          ...localConfig,
+          scanPaths: [...localConfig.scanPaths, selected]
+        };
       }
     } catch (e) {
       console.error('Folder selection failed:', e);
@@ -48,7 +65,10 @@
     try {
       const selected = await invoke<string | null>('select_folder', { defaultPath: localConfig.backupDestination || null });
       if (selected) {
-        localConfig.backupDestination = selected;
+        localConfig = {
+          ...localConfig,
+          backupDestination: selected
+        };
       }
     } catch (e) {
       console.error('Folder selection failed:', e);
@@ -56,40 +76,63 @@
   }
 
   function removeScanPath(index: number) {
-    localConfig.scanPaths = localConfig.scanPaths.filter((_, i) => i !== index);
+    localConfig = {
+      ...localConfig,
+      scanPaths: localConfig.scanPaths.filter((_, i) => i !== index)
+    };
   }
 
   function addExcludePattern() {
-    if (newPatternInput.trim() && !localConfig.customExcludePatterns.includes(newPatternInput.trim())) {
-      localConfig.customExcludePatterns = [...localConfig.customExcludePatterns, newPatternInput.trim()];
+    const trimmed = newPatternInput.trim();
+    if (trimmed && !localConfig.customExcludePatterns.includes(trimmed)) {
+      localConfig = {
+        ...localConfig,
+        customExcludePatterns: [...localConfig.customExcludePatterns, trimmed]
+      };
       newPatternInput = '';
     }
   }
 
   function removeExcludePattern(index: number) {
-    localConfig.customExcludePatterns = localConfig.customExcludePatterns.filter((_, i) => i !== index);
+    localConfig = {
+      ...localConfig,
+      customExcludePatterns: localConfig.customExcludePatterns.filter((_, i) => i !== index)
+    };
   }
 
   function addCategory() {
     const trimmed = newCategoryInput.trim();
     if (trimmed && !(localConfig.userCategories || []).includes(trimmed)) {
-      localConfig.userCategories = [...(localConfig.userCategories || []), trimmed];
+      localConfig = {
+        ...localConfig,
+        userCategories: [...(localConfig.userCategories || []), trimmed]
+      };
       newCategoryInput = '';
     }
   }
 
   function removeCategory(index: number) {
     if ((localConfig.userCategories || []).length > 1) {
-      localConfig.userCategories = (localConfig.userCategories || []).filter((_, i) => i !== index);
+      localConfig = {
+        ...localConfig,
+        userCategories: (localConfig.userCategories || []).filter((_, i) => i !== index)
+      };
     }
   }
 
   function resetCategories() {
-    localConfig.userCategories = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
+    localConfig = {
+      ...localConfig,
+      userCategories: ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他']
+    };
   }
 
   function handleSave() {
-    onSave(localConfig);
+    onSave({
+      ...localConfig,
+      customTargets: config.customTargets || [],
+      viewMode: config.viewMode || localConfig.viewMode || 'grid'
+    });
     onClose();
   }
 </script>
