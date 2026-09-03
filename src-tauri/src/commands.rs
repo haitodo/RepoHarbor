@@ -14,6 +14,7 @@ use crate::state::{load_backup_state, save_backup_state};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use tauri::Emitter;
 
 #[cfg(target_os = "windows")]
@@ -21,6 +22,15 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+static BACKUP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn backup_lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    BACKUP_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "another backup is finishing; please try again".to_string())
+}
 
 #[tauri::command]
 pub fn get_config(app_handle: tauri::AppHandle) -> AppConfig {
@@ -85,6 +95,7 @@ pub async fn backup_single_repo(
     custom_excludes: Vec<String>,
 ) -> Result<BackupResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _backup_guard = backup_lock()?;
         if backup_dest.trim().is_empty() || !Path::new(&backup_dest).exists() {
             return Err(format!(
                 "バックアップ保存先 ({}) にアクセスできません。外付けドライブが接続されているか確認してください。",
@@ -176,6 +187,7 @@ pub async fn backup_batch(
     custom_excludes: Vec<String>,
 ) -> Result<Vec<BackupResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _backup_guard = backup_lock()?;
         if backup_dest.trim().is_empty() || !Path::new(&backup_dest).exists() {
             return Err(format!(
                 "バックアップ保存先 ({}) にアクセスできません。外付けドライブが接続されているか確認してください。",
@@ -191,6 +203,10 @@ pub async fn backup_batch(
         let mut success_count = 0;
         let mut failed_count = 0;
         let mut skipped_count = 0;
+        let mut files_checked = 0;
+        let mut files_skipped = 0;
+        let mut files_copied = 0;
+        let mut bytes_transferred = 0;
 
         for (idx, repo) in repos.iter().enumerate() {
             let current_index = idx + 1;
@@ -250,6 +266,16 @@ pub async fn backup_batch(
             }
 
             results.push(res);
+            let last = results.last().expect("result was just pushed");
+            files_checked += last.files_checked;
+            files_skipped += last.files_skipped;
+            files_copied += last.source_files_copied;
+            bytes_transferred += last.bytes_transferred;
+            // Persist checkpoints during long batches so a disconnect or crash
+            // only requires a small amount of work to be retried.
+            if current_index % 5 == 0 {
+                let _ = save_backup_state(&app_handle, &backup_dest, &backup_state);
+            }
         }
 
         let _ = save_backup_state(&app_handle, &backup_dest, &backup_state);
@@ -266,7 +292,10 @@ pub async fn backup_batch(
                 success_count,
                 failed_count,
                 skipped_count,
-                ..Default::default()
+                files_checked,
+                files_skipped,
+                files_copied,
+                bytes_transferred,
             },
         );
 
@@ -420,6 +449,7 @@ pub async fn backup_single_custom_target(
     backup_dest: String,
 ) -> Result<BackupResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _backup_guard = backup_lock()?;
         let has_custom = target.custom_destination.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
         if !has_custom && (backup_dest.trim().is_empty() || !Path::new(&backup_dest).exists()) {
             return Err(format!(
@@ -526,6 +556,7 @@ pub async fn backup_custom_targets_batch(
     backup_dest: String,
 ) -> Result<Vec<BackupResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _backup_guard = backup_lock()?;
         let any_needs_global = targets.iter().any(|t| t.custom_destination.as_deref().unwrap_or("").trim().is_empty());
         if any_needs_global && (backup_dest.trim().is_empty() || !Path::new(&backup_dest).exists()) {
             return Err(format!(
@@ -541,6 +572,10 @@ pub async fn backup_custom_targets_batch(
         let mut success_count = 0;
         let mut failed_count = 0;
         let mut skipped_count = 0;
+        let mut files_checked = 0;
+        let mut files_skipped = 0;
+        let mut files_copied = 0;
+        let mut bytes_transferred = 0;
 
         let mut updated_targets = Vec::new();
 
@@ -603,6 +638,11 @@ pub async fn backup_custom_targets_batch(
             }
 
             results.push(res);
+            let last = results.last().expect("result was just pushed");
+            files_checked += last.files_checked;
+            files_skipped += last.files_skipped;
+            files_copied += last.source_files_copied;
+            bytes_transferred += last.bytes_transferred;
             updated_targets.push(target);
         }
 
@@ -626,7 +666,10 @@ pub async fn backup_custom_targets_batch(
                 success_count,
                 failed_count,
                 skipped_count,
-                ..Default::default()
+                files_checked,
+                files_skipped,
+                files_copied,
+                bytes_transferred,
             },
         );
 

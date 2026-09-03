@@ -1,6 +1,44 @@
 use crate::models::{AppConfig, LocalRepo};
 use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn write_atomic(path: &std::path::Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "config file has no parent directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = parent.join(format!(".{name}.{nonce}.tmp"));
+    let result = (|| {
+        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        let old = parent.join(format!(".{name}.{nonce}.old"));
+        let had_old = path.exists();
+        if had_old {
+            fs::rename(path, &old).map_err(|e| e.to_string())?;
+        }
+        if let Err(error) = fs::rename(&temp, path) {
+            if had_old {
+                let _ = fs::rename(&old, path);
+            }
+            return Err(error.to_string());
+        }
+        if had_old {
+            let _ = fs::remove_file(old);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
 
 /// 設定ファイルの保存場所を取得
 pub fn get_config_path(app_handle: &tauri::AppHandle) -> PathBuf {
@@ -39,7 +77,7 @@ pub fn save_config(app_handle: &tauri::AppHandle, config: &AppConfig) -> Result<
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| format!("設定のシリアライズエラー: {}", e))?;
 
-    fs::write(&path, content)
+    write_atomic(&path, &content)
         .map_err(|e| format!("設定ファイルの書き込みエラー ({}): {}", path.display(), e))?;
 
     Ok(())
@@ -79,7 +117,7 @@ pub fn save_local_cache(app_handle: &tauri::AppHandle, repos: &[LocalRepo]) -> R
     let content = serde_json::to_string_pretty(repos)
         .map_err(|e| format!("キャッシュのシリアライズエラー: {}", e))?;
 
-    fs::write(&path, content)
+    write_atomic(&path, &content)
         .map_err(|e| format!("キャッシュファイルの書き込みエラー ({}): {}", path.display(), e))?;
 
     Ok(())

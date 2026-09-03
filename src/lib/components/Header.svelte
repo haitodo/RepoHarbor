@@ -36,6 +36,7 @@
   $: gitNeedsBackup = repos.filter(r => r.needsBackup).length;
   $: targetNeedsBackup = customTargets.filter(t => t.enabled && t.needsBackup).length;
   $: totalNeedsBackup = gitNeedsBackup + targetNeedsBackup;
+  $: needsGlobalDrive = gitNeedsBackup > 0 || customTargets.some(t => t.enabled && t.needsBackup && !t.customDestination?.trim());
 </script>
 
 <header class="header geek-panel">
@@ -131,7 +132,7 @@
       <span>GitHub</span>
     </button>
 
-    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || totalNeedsBackup === 0 || !isDriveConnected} title={!isDriveConnected ? "保存先ドライブが未接続です" : "要バックアップの全対象を一括差分保存"}>
+    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || totalNeedsBackup === 0 || (needsGlobalDrive && !isDriveConnected)} title={(needsGlobalDrive && !isDriveConnected) ? "共通バックアップ先のドライブが未接続です" : "要バックアップの全対象を一括差分保存"}>
       {#if isBackingUp}
         <RefreshCw size={13} class="spin" />
         <span>差分保存中...</span>

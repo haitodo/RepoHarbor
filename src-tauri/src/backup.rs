@@ -4,9 +4,12 @@ use crate::models::{
 use chrono::Local;
 use filetime::{set_file_mtime, FileTime};
 use glob::Pattern;
+use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 #[cfg(target_os = "windows")]
@@ -20,6 +23,84 @@ fn create_silent_command(program: &str) -> Command {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[derive(Default)]
+struct CopyStats {
+    checked: usize,
+    skipped: usize,
+    copied: usize,
+    bytes: u64,
+}
+
+/// Copy through a temporary file so an interrupted backup never leaves a
+/// truncated destination file. The final rename is atomic on the same volume.
+fn copy_file_safely(src: &Path, dest: &Path) -> io::Result<u64> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
+    fs::create_dir_all(parent)?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let temp = parent.join(format!(".{file_name}.repoharbor-{nonce}.part"));
+
+    let result = (|| {
+        let bytes = fs::copy(src, &temp)?;
+        let file = fs::OpenOptions::new().read(true).write(true).open(&temp)?;
+        file.sync_all()?;
+        if let Ok(meta) = fs::metadata(src) {
+            let _ = set_file_mtime(&temp, FileTime::from_last_modification_time(&meta));
+        }
+
+        install_temp_file(&temp, dest)?;
+
+        let written = fs::metadata(dest)?.len();
+        if written != bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("copied size mismatch: expected {bytes}, got {written}"),
+            ));
+        }
+        Ok(bytes)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn install_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
+    let old = dest.with_file_name(format!(
+        ".{}.repoharbor-old-{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let had_old = dest.exists();
+    if had_old {
+        fs::rename(dest, &old)?;
+    }
+    if let Err(error) = fs::rename(temp, dest) {
+        if had_old {
+            let _ = fs::rename(&old, dest);
+        }
+        return Err(error);
+    }
+    if had_old {
+        let _ = fs::remove_file(old);
+    }
+    Ok(())
+}
+
+fn replace_file_from_temp(temp: &Path, dest: &Path) -> Result<(), String> {
+    install_temp_file(temp, dest).map_err(|e| format!("{}: {}", dest.display(), e))
 }
 
 /// 単一リポジトリのバックアップ実行
@@ -78,8 +159,19 @@ where
     let mirrors_dir = dest_path.join("GitMirror");
     let logs_dir = dest_path.join("Logs");
 
-    let _ = fs::create_dir_all(&mirrors_dir);
-    let _ = fs::create_dir_all(&logs_dir);
+    if let Err(error) = fs::create_dir_all(&mirrors_dir).and_then(|_| fs::create_dir_all(&logs_dir)) {
+        return BackupResult {
+            repo_name: repo.name.clone(),
+            success: false,
+            skipped: false,
+            message: format!("backup folders could not be created: {error}"),
+            source_files_copied: 0,
+            bundle_created: false,
+            timestamp,
+            target_type: "GitRepo".to_string(),
+            ..Default::default()
+        };
+    }
 
     let bundle_path_check = mirrors_dir.join(format!("{}.bundle", repo.name));
     let mirror_git_check = mirrors_dir.join(format!("{}.git", repo.name));
@@ -145,13 +237,19 @@ where
         let local_path = Path::new(local_path_str);
         if local_path.exists() {
             // ローカルバックアップ用ディレクトリを作成
-            let _ = fs::create_dir_all(&repos_dir);
+            if let Err(error) = fs::create_dir_all(&repos_dir) {
+                result.success = false;
+                result.message = format!("repository backup folder could not be created: {error}");
+            }
 
             // 1. ローカルソースコードの差分コピー
             on_step("ソースファイルコピー中...");
             match copy_local_source_files(local_path, &repos_dir, &compiled_patterns) {
-                Ok(count) => {
-                    result.source_files_copied = count;
+                Ok(stats) => {
+                    result.source_files_copied = stats.copied;
+                    result.files_checked = stats.checked;
+                    result.files_skipped = stats.skipped;
+                    result.bytes_transferred = stats.bytes;
                 }
                 Err(e) => {
                     result.success = false;
@@ -170,6 +268,7 @@ where
                     bundle_rel_path = Some(format!("GitMirror/{}", bundle_name));
                 }
                 Err(e) => {
+                    result.success = false;
                     result.message.push_str(&format!("Git bundle 生成失敗: {}; ", e));
                 }
             }
@@ -232,11 +331,14 @@ where
         "FAILED"
     };
     let log_entry = format!(
-        "[{}] Repo: {}, Status: {}, Copied: {} files, Bundle: {}, Message: {}\n",
+        "[{}] Repo: {}, Status: {}, Checked: {}, Skipped: {}, Copied: {} files, Bytes: {}, Bundle: {}, Message: {}\n",
         timestamp,
         repo.name,
         status_str,
+        result.files_checked,
+        result.files_skipped,
         result.source_files_copied,
+        result.bytes_transferred,
         result.bundle_created,
         result.message
     );
@@ -254,44 +356,61 @@ fn copy_local_source_files(
     src_dir: &Path,
     dest_dir: &Path,
     exclude_patterns: &[Pattern],
-) -> Result<usize, String> {
+) -> Result<CopyStats, String> {
     let mut files_to_copy: Vec<PathBuf> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut force_copy = HashSet::new();
 
     // 1. git ls-files で追跡対象ファイル一覧を取得
     let mut cmd = create_silent_command("git");
-    cmd.current_dir(src_dir).args(&["ls-files"]);
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let rel = line.trim();
-                if !rel.is_empty() {
-                    files_to_copy.push(PathBuf::from(rel));
-                }
+    cmd.current_dir(src_dir).args(["ls-files", "-z"]);
+    let tracked_output = cmd
+        .output()
+        .map_err(|e| format!("git ls-files failed: {e}"))?;
+    if !tracked_output.status.success() {
+        return Err(String::from_utf8_lossy(&tracked_output.stderr).trim().to_string());
+    }
+    for rel in tracked_output.stdout.split(|b| *b == 0) {
+        if !rel.is_empty() {
+            let path = PathBuf::from(String::from_utf8_lossy(rel).as_ref());
+            if seen.insert(path.clone()) {
+                files_to_copy.push(path);
             }
         }
     }
 
-    // 2. git status --porcelain で未追跡 (??) ファイルを取得
+    // 2. .gitignore を尊重しつつ変更・未追跡ファイルを取得する。
+    // 変更ファイルは時刻の粒度が粗いファイルシステムでも必ず更新する。
     let mut cmd = create_silent_command("git");
-    cmd.current_dir(src_dir).args(&["status", "--porcelain"]);
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if line.starts_with("?? ") {
-                    let rel = line[3..].trim().trim_matches('"');
-                    if !rel.is_empty() {
-                        files_to_copy.push(PathBuf::from(rel));
-                    }
-                }
+    cmd.current_dir(src_dir).args(["ls-files", "--modified", "--others", "--exclude-standard", "-z"]);
+    let untracked_output = cmd
+        .output()
+        .map_err(|e| format!("git ls-files (untracked) failed: {e}"))?;
+    if !untracked_output.status.success() {
+        return Err(String::from_utf8_lossy(&untracked_output.stderr).trim().to_string());
+    }
+    for rel in untracked_output.stdout.split(|b| *b == 0) {
+        if !rel.is_empty() {
+            let path = PathBuf::from(String::from_utf8_lossy(rel).as_ref());
+            force_copy.insert(path.clone());
+            if seen.insert(path.clone()) {
+                files_to_copy.push(path);
             }
         }
     }
 
-    let mut copy_count = 0;
+    let mut stats = CopyStats::default();
+    let mut errors = Vec::new();
 
     for rel_path in files_to_copy {
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            errors.push(format!("invalid relative path: {}", rel_path.display()));
+            continue;
+        }
         let rel_str = rel_path.to_string_lossy().replace('\\', "/");
 
         // カスタム除外パターンのチェック
@@ -300,25 +419,31 @@ fn copy_local_source_files(
             continue;
         }
 
+        stats.checked += 1;
+
         let full_src = src_dir.join(&rel_path);
         let full_dest = dest_dir.join(&rel_path);
 
         if full_src.is_file() {
-            if should_copy_file(&full_src, &full_dest) {
-                if let Some(parent) = full_dest.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if fs::copy(&full_src, &full_dest).is_ok() {
-                    if let Ok(meta) = fs::metadata(&full_src) {
-                        let _ = set_file_mtime(&full_dest, FileTime::from_last_modification_time(&meta));
+            if force_copy.contains(&rel_path) || should_copy_file(&full_src, &full_dest) {
+                match copy_file_safely(&full_src, &full_dest) {
+                    Ok(bytes) => {
+                        stats.copied += 1;
+                        stats.bytes += bytes;
                     }
-                    copy_count += 1;
+                    Err(e) => errors.push(format!("{}: {}", full_src.display(), e)),
                 }
+            } else {
+                stats.skipped += 1;
             }
         }
     }
 
-    Ok(copy_count)
+    if errors.is_empty() {
+        Ok(stats)
+    } else {
+        Err(format!("{} file(s) could not be copied: {}", errors.len(), errors.join("; ")))
+    }
 }
 
 /// サイズと更新日時による差分比較 (一致すればコピー不要)
@@ -352,11 +477,13 @@ pub fn should_copy_file(src: &Path, dest: &Path) -> bool {
 
 /// `git bundle create <bundle_path> --all` による Git 履歴バックアップ
 fn create_git_bundle(repo_dir: &Path, bundle_path: &Path) -> Result<(), String> {
+    let temp_bundle = bundle_path.with_extension("bundle.part");
+    let _ = fs::remove_file(&temp_bundle);
     let mut cmd = create_silent_command("git");
     cmd.current_dir(repo_dir).args(&[
         "bundle",
         "create",
-        bundle_path.to_str().unwrap_or_default(),
+        temp_bundle.to_str().unwrap_or_default(),
         "--all",
     ]);
 
@@ -365,8 +492,9 @@ fn create_git_bundle(repo_dir: &Path, bundle_path: &Path) -> Result<(), String> 
         .map_err(|e| format!("git bundle コマンド起動エラー: {}", e))?;
 
     if output.status.success() {
-        Ok(())
+        replace_file_from_temp(&temp_bundle, bundle_path)
     } else {
+        let _ = fs::remove_file(&temp_bundle);
         Err(String::from_utf8_lossy(&output.stderr).to_string())
     }
 }
@@ -393,7 +521,7 @@ fn sync_remote_mirror(
         }
     }
 
-    if mirror_dir.exists() {
+    if mirror_dir.is_dir() {
         cmd.current_dir(mirror_dir).args(&["remote", "update"]);
         let output = cmd
             .output()
@@ -407,18 +535,30 @@ fn sync_remote_mirror(
         if let Some(parent) = mirror_dir.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let partial_dir = mirror_dir.with_file_name(format!(
+            ".{}.partial-{}",
+            mirror_dir.file_name().and_then(|n| n.to_str()).unwrap_or("mirror"),
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&partial_dir);
         cmd.args(&[
             "clone",
             "--mirror",
             remote_url,
-            mirror_dir.to_str().unwrap_or_default(),
+            partial_dir.to_str().unwrap_or_default(),
         ]);
         let output = cmd
             .output()
             .map_err(|e| format!("git clone --mirror エラー: {}", e))?;
         if output.status.success() {
-            Ok(())
+            if let Err(e) = fs::rename(&partial_dir, mirror_dir) {
+                let _ = fs::remove_dir_all(&partial_dir);
+                Err(format!("mirror replacement failed: {e}"))
+            } else {
+                Ok(())
+            }
         } else {
+            let _ = fs::remove_dir_all(&partial_dir);
             Err(String::from_utf8_lossy(&output.stderr).to_string())
         }
     }
@@ -522,7 +662,17 @@ where
 
     on_step("差分検査を準備中...", 0, 0, 0, 0);
 
-    let _ = fs::create_dir_all(&dest_root);
+    if let Err(e) = fs::create_dir_all(&dest_root) {
+        return BackupResult {
+            repo_name: target.name.clone(),
+            success: false,
+            skipped: false,
+            message: format!("backup destination could not be created: {e}"),
+            timestamp,
+            target_type: "CustomTarget".to_string(),
+            ..Default::default()
+        };
+    }
     let logs_dir = if !backup_dest.trim().is_empty() {
         Path::new(backup_dest).join("Logs")
     } else {
@@ -554,16 +704,10 @@ where
         on_step("ファイル差分検査中...", 1, 0, 0, 0);
 
         if should_copy_file(src_path, &dest_file) {
-            if let Some(parent) = dest_file.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            match fs::copy(src_path, &dest_file) {
+            match copy_file_safely(src_path, &dest_file) {
                 Ok(bytes) => {
                     files_copied = 1;
                     bytes_transferred = bytes;
-                    if let Ok(m) = fs::metadata(src_path) {
-                        let _ = set_file_mtime(&dest_file, FileTime::from_last_modification_time(&m));
-                    }
                 }
                 Err(e) => {
                     return BackupResult {
@@ -604,19 +748,25 @@ where
             let dest_file = dest_root.join(rel_path);
 
             if should_copy_file(entry_path, &dest_file) {
-                if let Some(parent) = dest_file.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                match fs::copy(entry_path, &dest_file) {
+                match copy_file_safely(entry_path, &dest_file) {
                     Ok(bytes) => {
                         files_copied += 1;
                         bytes_transferred += bytes;
-                        if let Ok(m) = fs::metadata(entry_path) {
-                            let _ = set_file_mtime(&dest_file, FileTime::from_last_modification_time(&m));
-                        }
                     }
                     Err(e) => {
-                        eprintln!("ファイルコピーエラー ({}): {}", entry_path.display(), e);
+                        return BackupResult {
+                            repo_name: target.name.clone(),
+                            success: false,
+                            skipped: false,
+                            message: format!("file copy failed ({}): {}", entry_path.display(), e),
+                            timestamp: timestamp.clone(),
+                            target_type: "CustomTarget".to_string(),
+                            files_checked,
+                            files_skipped,
+                            source_files_copied: files_copied,
+                            bytes_transferred,
+                            ..Default::default()
+                        };
                     }
                 }
             } else {
