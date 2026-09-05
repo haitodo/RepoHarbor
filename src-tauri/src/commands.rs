@@ -6,7 +6,7 @@ use crate::config;
 use crate::github::fetch_github_repositories;
 use crate::matcher::match_repositories;
 use crate::models::{
-    AppConfig, BackupProgressPayload, BackupResult, CustomBackupTarget, GitHubRepo, LocalRepo,
+    AppConfig, BackupProgressPayload, BackupResult, CustomBackupTarget, FileInfo, GitHubRepo, LocalRepo,
     MatchedRepo,
 };
 use crate::scanner::scan_local_repositories_with_cache;
@@ -305,7 +305,6 @@ pub async fn backup_batch(
     .map_err(|e| format!("一括バックアップ処理中にエラーが発生しました: {}", e))?
 }
 
-
 #[tauri::command]
 pub fn open_in_explorer(path: String) -> Result<(), String> {
     let p = Path::new(&path);
@@ -360,7 +359,6 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
-
 #[tauri::command]
 pub fn read_recent_logs(backup_dest: String) -> Result<Vec<String>, String> {
     if backup_dest.trim().is_empty() {
@@ -369,7 +367,9 @@ pub fn read_recent_logs(backup_dest: String) -> Result<Vec<String>, String> {
 
     let dest_path = Path::new(&backup_dest);
     if !dest_path.exists() {
-        return Ok(vec!["保存先ドライブが非接続のため、ログを読み込めません。".to_string()]);
+        return Ok(vec![
+            "保存先ドライブが非接続のため、ログを読み込めません。".to_string()
+        ]);
     }
 
     let logs_dir = dest_path.join("Logs");
@@ -458,6 +458,75 @@ pub fn select_file(default_path: Option<String>) -> Option<String> {
     }
     let res = dialog.pick_file();
     res.map(|path| path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn select_files(default_path: Option<String>) -> Vec<String> {
+    let mut dialog = rfd::FileDialog::new();
+    if let Some(ref p) = default_path {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed);
+            let dir = if candidate.is_file() {
+                candidate.parent()
+            } else {
+                Some(candidate)
+            };
+            if let Some(dir) = dir.filter(|p| p.exists()) {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+    }
+    dialog
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| path.to_string_lossy().to_string())
+        .collect()
+}
+
+/// 選択またはドロップされたファイルの一覧からメタ情報（存在有無、サイズ、種別、更新日時）を取得
+#[tauri::command]
+pub fn get_files_info(paths: Vec<String>) -> Vec<FileInfo> {
+    paths
+        .into_iter()
+        .map(|p| {
+            let path_obj = Path::new(&p);
+            let name = path_obj
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.clone());
+            if !path_obj.exists() {
+                return FileInfo {
+                    path: p,
+                    name,
+                    size: 0,
+                    exists: false,
+                    is_dir: false,
+                    last_modified: None,
+                };
+            }
+
+            let is_dir = path_obj.is_dir();
+            let metadata = path_obj.metadata().ok();
+            let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+            let last_modified = metadata
+                .and_then(|m| m.modified().ok())
+                .map(|systime| {
+                    let dt: chrono::DateTime<chrono::Local> = systime.into();
+                    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+                });
+
+            FileInfo {
+                path: p,
+                name,
+                size,
+                exists: true,
+                is_dir,
+                last_modified,
+            }
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -711,7 +780,7 @@ pub fn check_custom_targets_status(
 
     for target in config.custom_targets.iter_mut() {
         if let Some(dest_root) = resolve_custom_target_dest_root(target, &backup_dest) {
-            let actual_path = if target.is_directory {
+            let actual_path = if target.is_directory || !target.source_paths.is_empty() {
                 dest_root
             } else {
                 let file_name = Path::new(&target.path).file_name().unwrap_or_default();
@@ -721,14 +790,10 @@ pub fn check_custom_targets_status(
                 target.backup_path = Some(actual_path.to_string_lossy().to_string());
             }
         }
-        target.needs_backup = check_custom_target_needs_backup(
-            target,
-            &backup_dest,
-            &global_excludes,
-        );
+        target.needs_backup =
+            check_custom_target_needs_backup(target, &backup_dest, &global_excludes);
     }
 
     let _ = config::save_config(&app_handle, &config);
     config.custom_targets
 }
-

@@ -2,6 +2,7 @@
   import { 
     Folder, 
     File, 
+    Files,
     Clock, 
     Play, 
     RefreshCw, 
@@ -79,6 +80,8 @@
       />
       {#if target.isDirectory}
         <Folder size={15} class="type-icon folder" />
+      {:else if target.sourcePaths && target.sourcePaths.length > 1}
+        <Files size={15} class="type-icon file" />
       {:else}
         <File size={15} class="type-icon file" />
       {/if}
@@ -114,8 +117,12 @@
   </div>
 
   <div class="card-body">
-    <div class="meta-row" title={target.path}>
-      <span class="path-text">{target.path}</span>
+    <div class="meta-row" title={target.sourcePaths && target.sourcePaths.length > 1 ? target.sourcePaths.join('\n') : target.path}>
+      {#if target.sourcePaths && target.sourcePaths.length > 1}
+        <span class="path-text">{target.sourcePaths[0]} 外 {target.sourcePaths.length - 1}件</span>
+      {:else}
+        <span class="path-text">{target.path}</span>
+      {/if}
     </div>
 
     {#if target.description}
@@ -127,6 +134,11 @@
         <div class="detail-item" title="総検査ファイル数 / 転送サイズ">
           <Database size={10} />
           <span>{target.lastTotalFiles > 0 ? `${target.lastTotalFiles}件 (${formatBytes(target.lastBytesCopied)})` : '未スキャン'}</span>
+        </div>
+      {:else if target.sourcePaths && target.sourcePaths.length > 1}
+        <div class="detail-item" title={target.sourcePaths.map((p, i) => target.sourceNames?.[i] || p).join('\n')}>
+          <Files size={10} />
+          <span>{target.sourcePaths.length}件のファイル</span>
         </div>
       {:else}
         <div class="detail-item" title="単一ファイル">

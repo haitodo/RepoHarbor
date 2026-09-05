@@ -550,6 +550,9 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
   }
 
   .tabs-bar {
@@ -560,6 +563,7 @@
     padding-bottom: 6px;
     gap: 10px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .tabs-list {
@@ -606,6 +610,7 @@
     gap: 8px;
     overflow-x: auto;
     padding-bottom: 2px;
+    flex-shrink: 0;
   }
 
   .filter-label {
@@ -728,6 +733,7 @@
     animation: fadeIn 0.15s ease-out;
     gap: 10px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .selection-info {
@@ -760,10 +766,20 @@
     flex-wrap: wrap;
   }
 
+  .repo-table-container {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+
   .repo-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
     gap: 10px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 4px;
   }
 
   .repo-grid.dense {
@@ -779,6 +795,9 @@
     padding: 40px 20px;
     text-align: center;
     background: var(--bg-surface);
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   :global(.empty-icon) {

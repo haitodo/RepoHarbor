@@ -28,6 +28,8 @@ pub fn run() {
             read_recent_logs,
             select_folder,
             select_file,
+            select_files,
+            get_files_info,
             check_path_exists,
             backup_single_custom_target,
             backup_custom_targets_batch,

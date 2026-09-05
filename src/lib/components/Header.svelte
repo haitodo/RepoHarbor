@@ -162,6 +162,7 @@
     gap: 12px;
     background: var(--bg-surface);
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .brand {

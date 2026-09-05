@@ -2,6 +2,7 @@
   import { 
     Folder, 
     File, 
+    Files,
     Clock, 
     Play, 
     RefreshCw, 
@@ -95,6 +96,8 @@
     <span class="type-pill">
       {#if target.isDirectory}
         <Folder size={11} class="type-icon folder" /> フォルダ
+      {:else if target.sourcePaths && target.sourcePaths.length > 1}
+        <Files size={11} class="type-icon file" /> ファイル ({target.sourcePaths.length})
       {:else}
         <File size={11} class="type-icon file" /> ファイル
       {/if}
@@ -122,13 +125,19 @@
     {/if}
   </td>
 
-  <td class="col-path" title={target.path}>
-    <span class="path-text">{target.path}</span>
+  <td class="col-path" title={target.sourcePaths && target.sourcePaths.length > 1 ? target.sourcePaths.join('\n') : target.path}>
+    {#if target.sourcePaths && target.sourcePaths.length > 1}
+      <span class="path-text">{target.sourcePaths[0]} 外 {target.sourcePaths.length - 1}件</span>
+    {:else}
+      <span class="path-text">{target.path}</span>
+    {/if}
   </td>
 
   <td class="col-stats">
     {#if target.isDirectory}
       <span class="stat-tag"><Database size={10} /> {target.lastTotalFiles > 0 ? `${target.lastTotalFiles}件 (${formatBytes(target.lastBytesCopied)})` : '-'}</span>
+    {:else if target.sourcePaths && target.sourcePaths.length > 1}
+      <span class="stat-tag"><Files size={10} /> {target.sourcePaths.length}ファイル</span>
     {:else}
       <span class="stat-tag"><File size={10} /> 単一ファイル</span>
     {/if}

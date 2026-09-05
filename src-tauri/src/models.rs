@@ -45,6 +45,27 @@ pub struct CustomBackupTarget {
     pub backup_path: Option<String>,
     #[serde(default)]
     pub custom_destination: Option<String>,
+    /// 複数ファイル対象の入力パス（未設定の場合は従来の path を使用）
+    #[serde(default)]
+    pub source_paths: Vec<String>,
+    /// source_paths と同じ順序の保存ファイル名
+    #[serde(default)]
+    pub source_names: Vec<String>,
+    /// 複数ファイルをまとめる保存先フォルダ名
+    #[serde(default)]
+    pub destination_folder: Option<String>,
+}
+
+/// ファイル追加時に取得するファイル情報
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileInfo {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub last_modified: Option<String>,
 }
 
 /// アプリケーション全体の共有設定
@@ -255,5 +276,3 @@ pub struct BackupProgressPayload {
     #[serde(default)]
     pub bytes_transferred: u64,
 }
-
-

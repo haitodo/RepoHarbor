@@ -60,7 +60,7 @@
 </div>
 
 <style>
-  .progress-banner { margin-bottom: 12px; padding: 10px 14px; background: var(--bg-surface); border: 1px solid var(--accent-blue); border-radius: var(--radius-md); box-shadow: 0 4px 12px rgba(0,0,0,.4); animation: fadeIn .2s ease-out; }
+  .progress-banner { margin-bottom: 12px; padding: 10px 14px; background: var(--bg-surface); border: 1px solid var(--accent-blue); border-radius: var(--radius-md); box-shadow: 0 4px 12px rgba(0,0,0,.4); animation: fadeIn .2s ease-out; flex-shrink: 0; }
   .progress-banner.finished { border-color: var(--accent-green); }
   .banner-header, .detail-row, .header-right, .title-group, .stats-group, .file-stats { display: flex; align-items: center; }
   .banner-header { justify-content: space-between; margin-bottom: 6px; }

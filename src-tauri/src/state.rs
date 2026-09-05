@@ -124,4 +124,3 @@ pub fn save_backup_state(
 
     Ok(())
 }
-

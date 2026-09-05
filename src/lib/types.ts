@@ -15,6 +15,21 @@ export interface CustomBackupTarget {
     needsBackup: boolean;
     backupPath?: string;
     customDestination?: string | null;
+    /** 複数ファイル対象で使用する入力ファイル一覧 */
+    sourcePaths?: string[];
+    /** sourcePaths と同じ順序の保存ファイル名 */
+    sourceNames?: string[];
+    /** 複数ファイルをまとめるカテゴリ内フォルダ名 */
+    destinationFolder?: string;
+}
+
+export interface FileInfo {
+    path: string;
+    name: string;
+    size: number;
+    exists: boolean;
+    isDir: boolean;
+    lastModified?: string;
 }
 
 export interface AppConfig {
