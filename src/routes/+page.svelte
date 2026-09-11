@@ -79,15 +79,19 @@
     });
 
     await loadSettings();
-    await checkDriveConnected();
     await loadLocalCache();
+
+    const tasks: Promise<any>[] = [];
     if (localRepos.length === 0) {
-      await handleScanLocal();
+      tasks.push(handleScanLocal());
     }
     if (config.githubToken) {
-      await handleFetchGithub();
+      tasks.push(handleFetchGithub());
     }
-    await checkCustomTargetsStatus();
+    tasks.push(checkCustomTargetsStatus());
+
+    await Promise.allSettled(tasks);
+    await rematch();
   });
 
   onDestroy(() => {

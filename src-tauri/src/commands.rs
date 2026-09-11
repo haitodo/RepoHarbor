@@ -771,29 +771,43 @@ pub async fn backup_custom_targets_batch(
 }
 
 #[tauri::command]
-pub fn check_custom_targets_status(
+pub async fn check_custom_targets_status(
     app_handle: tauri::AppHandle,
     backup_dest: String,
-) -> Vec<CustomBackupTarget> {
-    let mut config = config::load_config(&app_handle);
-    let global_excludes = config.custom_exclude_patterns.clone();
+) -> Result<Vec<CustomBackupTarget>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut config = config::load_config(&app_handle);
+        let global_excludes = config.custom_exclude_patterns.clone();
+        let mut changed = false;
 
-    for target in config.custom_targets.iter_mut() {
-        if let Some(dest_root) = resolve_custom_target_dest_root(target, &backup_dest) {
-            let actual_path = if target.is_directory || !target.source_paths.is_empty() {
-                dest_root
-            } else {
-                let file_name = Path::new(&target.path).file_name().unwrap_or_default();
-                dest_root.join(file_name)
-            };
-            if actual_path.exists() {
-                target.backup_path = Some(actual_path.to_string_lossy().to_string());
+        for target in config.custom_targets.iter_mut() {
+            if let Some(dest_root) = resolve_custom_target_dest_root(target, &backup_dest) {
+                let actual_path = if target.is_directory || !target.source_paths.is_empty() {
+                    dest_root
+                } else {
+                    let file_name = Path::new(&target.path).file_name().unwrap_or_default();
+                    dest_root.join(file_name)
+                };
+                if actual_path.exists() {
+                    let path_str = actual_path.to_string_lossy().to_string();
+                    if target.backup_path.as_deref() != Some(&path_str) {
+                        target.backup_path = Some(path_str);
+                        changed = true;
+                    }
+                }
+            }
+            let needed = check_custom_target_needs_backup(target, &backup_dest, &global_excludes);
+            if target.needs_backup != needed {
+                target.needs_backup = needed;
+                changed = true;
             }
         }
-        target.needs_backup =
-            check_custom_target_needs_backup(target, &backup_dest, &global_excludes);
-    }
 
-    let _ = config::save_config(&app_handle, &config);
-    config.custom_targets
+        if changed {
+            let _ = config::save_config(&app_handle, &config);
+        }
+        Ok(config.custom_targets)
+    })
+    .await
+    .map_err(|e| format!("カスタムターゲット状態確認中にエラーが発生しました: {}", e))?
 }

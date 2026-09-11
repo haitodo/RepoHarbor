@@ -50,8 +50,6 @@ fn copy_file_safely(src: &Path, dest: &Path) -> io::Result<u64> {
 
     let result = (|| {
         let bytes = fs::copy(src, &temp)?;
-        let file = fs::OpenOptions::new().read(true).write(true).open(&temp)?;
-        file.sync_all()?;
         if let Ok(meta) = fs::metadata(src) {
             let _ = set_file_mtime(&temp, FileTime::from_last_modification_time(&meta));
         }
@@ -69,7 +67,7 @@ fn copy_file_safely(src: &Path, dest: &Path) -> io::Result<u64> {
     })();
 
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        let _ = remove_file_safely(&temp);
     }
     result
 }
@@ -94,9 +92,38 @@ fn install_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
         return Err(error);
     }
     if had_old {
-        let _ = fs::remove_file(old);
+        let _ = remove_file_safely(&old);
     }
     Ok(())
+}
+
+fn remove_file_safely(path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    fs::remove_file(path)
+}
+
+fn remove_dir_all_safely(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Ok(meta) = fs::metadata(entry.path()) {
+            if meta.permissions().readonly() {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(entry.path(), perms);
+            }
+        }
+    }
+    fs::remove_dir_all(dir)
 }
 
 fn replace_file_from_temp(temp: &Path, dest: &Path) -> Result<(), String> {
@@ -473,16 +500,12 @@ fn copy_local_source_files(
 
 /// サイズと更新日時による差分比較 (一致すればコピー不要)
 pub fn should_copy_file(src: &Path, dest: &Path) -> bool {
-    if !dest.exists() {
-        return true;
-    }
-
-    let src_meta = match fs::metadata(src) {
+    let dest_meta = match fs::metadata(dest) {
         Ok(m) => m,
         Err(_) => return true,
     };
 
-    let dest_meta = match fs::metadata(dest) {
+    let src_meta = match fs::metadata(src) {
         Ok(m) => m,
         Err(_) => return true,
     };
@@ -491,11 +514,16 @@ pub fn should_copy_file(src: &Path, dest: &Path) -> bool {
         return true;
     }
 
-    let src_mtime = src_meta.modified().ok();
-    let dest_mtime = dest_meta.modified().ok();
-
-    match (src_mtime, dest_mtime) {
-        (Some(s), Some(d)) => s > d,
+    match (src_meta.modified(), dest_meta.modified()) {
+        (Ok(s), Ok(d)) => {
+            // FAT32等の外付けドライブでは更新日時の分解能が2秒単位になるため、
+            // サイズが完全に一致し、かつ差が2秒未満の場合は同一と判定して無駄な再コピーを回避
+            if let Ok(diff) = s.duration_since(d) {
+                diff.as_secs() >= 2
+            } else {
+                false
+            }
+        }
         _ => true,
     }
 }
@@ -568,7 +596,7 @@ fn sync_remote_mirror(
                 .unwrap_or("mirror"),
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&partial_dir);
+        let _ = remove_dir_all_safely(&partial_dir);
         cmd.args(&[
             "clone",
             "--mirror",
@@ -580,13 +608,13 @@ fn sync_remote_mirror(
             .map_err(|e| format!("git clone --mirror エラー: {}", e))?;
         if output.status.success() {
             if let Err(e) = fs::rename(&partial_dir, mirror_dir) {
-                let _ = fs::remove_dir_all(&partial_dir);
+                let _ = remove_dir_all_safely(&partial_dir);
                 Err(format!("mirror replacement failed: {e}"))
             } else {
                 Ok(())
             }
         } else {
-            let _ = fs::remove_dir_all(&partial_dir);
+            let _ = remove_dir_all_safely(&partial_dir);
             Err(String::from_utf8_lossy(&output.stderr).to_string())
         }
     }
@@ -812,9 +840,40 @@ where
             files_skipped = 1;
         }
     } else {
-        // フォルダ全体の再帰的差分バックアップ
-        let walker = WalkDir::new(src_path).follow_links(false);
-        for entry in walker.into_iter().filter_map(|e| e.ok()) {
+        // フォルダ全体の再帰的差分バックアップ (ディレクトリ枝刈り付き)
+        let walker = WalkDir::new(src_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if !e.file_type().is_dir() {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                let lower = name.to_lowercase();
+                if lower == ".git"
+                    || lower == "node_modules"
+                    || lower == "target"
+                    || lower == ".venv"
+                    || lower == "venv"
+                    || lower == "vendor"
+                    || lower == ".cargo"
+                    || lower == "$recycle.bin"
+                    || lower == "system volume information"
+                {
+                    return false;
+                }
+                if let Ok(rel) = e.path().strip_prefix(src_path) {
+                    if !rel.as_os_str().is_empty() {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        let rel_dir_str = format!("{}/", rel_str);
+                        if compiled_patterns.iter().any(|p| p.matches(&rel_str) || p.matches(&rel_dir_str)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+        for entry in walker.filter_map(|e| e.ok()) {
             let entry_path = entry.path();
             if entry_path.is_dir() {
                 continue;
@@ -994,11 +1053,40 @@ pub fn check_custom_target_needs_backup(
         }
     }
 
-    for entry in WalkDir::new(src_path)
+    let walker = WalkDir::new(src_path)
         .follow_links(false)
         .into_iter()
-        .filter_map(|e| e.ok())
-    {
+        .filter_entry(|e| {
+            if !e.file_type().is_dir() {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            let lower = name.to_lowercase();
+            if lower == ".git"
+                || lower == "node_modules"
+                || lower == "target"
+                || lower == ".venv"
+                || lower == "venv"
+                || lower == "vendor"
+                || lower == ".cargo"
+                || lower == "$recycle.bin"
+                || lower == "system volume information"
+            {
+                return false;
+            }
+            if let Ok(rel) = e.path().strip_prefix(src_path) {
+                if !rel.as_os_str().is_empty() {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    let rel_dir_str = format!("{}/", rel_str);
+                    if patterns.iter().any(|p| p.matches(&rel_str) || p.matches(&rel_dir_str)) {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+    for entry in walker.filter_map(|e| e.ok()) {
         if entry.file_type().is_file() {
             if let Ok(rel) = entry.path().strip_prefix(src_path) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");

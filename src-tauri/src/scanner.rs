@@ -53,23 +53,39 @@ pub fn scan_local_repositories_with_cache(
                 if lower == ".git" {
                     return false;
                 }
-                // 依存関係やビルド生成物、システムフォルダは走査スキップ
-                lower != "node_modules"
-                    && lower != "target"
-                    && lower != ".venv"
-                    && lower != "venv"
-                    && lower != "vendor"
-                    && lower != ".cargo"
-                    && lower != ".rustup"
-                    && lower != "$recycle.bin"
-                    && lower != "system volume information"
+                // 依存関係やビルド生成物、システム・エディタフォルダは走査スキップ
+                !(lower == "node_modules"
+                    || lower == "target"
+                    || lower == ".venv"
+                    || lower == "venv"
+                    || lower == "vendor"
+                    || lower == ".cargo"
+                    || lower == ".rustup"
+                    || lower == "$recycle.bin"
+                    || lower == "system volume information"
+                    || lower == ".idea"
+                    || lower == ".vscode"
+                    || lower == "dist"
+                    || lower == "build"
+                    || lower == "out"
+                    || lower == ".next"
+                    || lower == ".nuxt"
+                    || lower == "bin"
+                    || lower == "obj"
+                    || lower == "tmp"
+                    || lower == "temp")
             });
 
-        for entry in walker.filter_map(|e| e.ok()) {
-            if entry.file_type().is_dir() {
-                // ディレクトリ直下に .git が存在するか確認
-                if entry.path().join(".git").exists() {
-                    repo_dirs.push(entry.path().to_path_buf());
+        let mut it = walker;
+        while let Some(entry_res) = it.next() {
+            if let Ok(entry) = entry_res {
+                if entry.file_type().is_dir() {
+                    // ディレクトリ直下に .git が存在するか確認
+                    if entry.path().join(".git").exists() {
+                        repo_dirs.push(entry.path().to_path_buf());
+                        // リポジトリ直下のサブディレクトリは再帰走査不要なのでスキップ
+                        it.skip_current_dir();
+                    }
                 }
             }
         }
@@ -108,7 +124,7 @@ pub fn scan_local_repositories_with_cache(
     repos
 }
 
-/// 単一のGitリポジトリディレクトリ情報を `git` コマンド経由で詳細取得
+/// 単一のGitリポジトリディレクトリ情報を高速取得
 pub fn inspect_git_repository(repo_path: &Path) -> Option<LocalRepo> {
     let repo_name = repo_path
         .file_name()
@@ -117,18 +133,32 @@ pub fn inspect_git_repository(repo_path: &Path) -> Option<LocalRepo> {
 
     let path_str = repo_path.to_string_lossy().to_string();
 
-    // Remote URL の取得
-    let remote_url = get_git_remote_url(repo_path);
+    // 1. Remote URL の高速取得 (.git/config を直接読み込み、失敗時は git remote get-url)
+    let remote_url = get_remote_url_fast(repo_path);
 
-    // HEAD SHA の取得
-    let head_sha = get_git_output(repo_path, &["rev-parse", "HEAD"]);
+    // 2. ブランチ名と HEAD SHA の高速取得 (.git/HEAD および refs を直接解析)
+    let (mut current_branch, mut head_sha) = get_branch_and_sha_fast(repo_path);
 
-    // カレントブランチの取得
-    let current_branch = get_git_output(repo_path, &["branch", "--show-current"])
-        .or_else(|| get_git_output(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"]));
+    // 3. git status --porcelain=v1 -b を1回のプロセス起動で取得
+    let status_raw = get_git_output(repo_path, &["status", "--porcelain=v1", "-b"]).unwrap_or_default();
 
-    // git status --porcelain の取得
-    let status_raw = get_git_output(repo_path, &["status", "--porcelain"]).unwrap_or_default();
+    // -b フラグによるブランチ情報のフォールバック抽出 (例: ## main...origin/main)
+    if current_branch.is_none() {
+        if let Some(first_line) = status_raw.lines().next() {
+            if let Some(branch_part) = first_line.strip_prefix("## ") {
+                let b = branch_part.split("...").next().unwrap_or("").trim();
+                let b = b.split(' ').next().unwrap_or("").trim();
+                if !b.is_empty() && b != "HEAD (no branch)" && b != "Initial commit on" {
+                    current_branch = Some(b.to_string());
+                }
+            }
+        }
+    }
+
+    // HEAD SHA が未取得の場合のみフォールバック
+    if head_sha.is_none() {
+        head_sha = get_git_output(repo_path, &["rev-parse", "HEAD"]);
+    }
 
     let (git_status_summary, has_untracked, is_dirty) = parse_git_status(&status_raw);
     let last_modified = get_repo_last_modified(repo_path, &status_raw);
@@ -146,6 +176,94 @@ pub fn inspect_git_repository(repo_path: &Path) -> Option<LocalRepo> {
     })
 }
 
+/// .git/config から直接 Remote URL を取得 (高速: 0 プロセス)
+fn get_remote_url_fast(repo_path: &Path) -> Option<String> {
+    let config_path = repo_path.join(".git").join("config");
+    if let Ok(content) = std::fs::read_to_string(&config_path) {
+        let mut in_origin_section = false;
+        let mut first_url = None;
+        let mut origin_url = None;
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let section = trimmed[1..trimmed.len() - 1].trim();
+                in_origin_section = section.eq_ignore_ascii_case("remote \"origin\"");
+            } else if let Some((key, val)) = trimmed.split_once('=') {
+                let key = key.trim();
+                if key.eq_ignore_ascii_case("url") {
+                    let url = val.trim().to_string();
+                    if in_origin_section {
+                        origin_url = Some(url);
+                        break;
+                    } else if first_url.is_none() {
+                        first_url = Some(url);
+                    }
+                }
+            }
+        }
+
+        if let Some(u) = origin_url.or(first_url) {
+            return Some(u);
+        }
+    }
+
+    get_git_remote_url(repo_path)
+}
+
+/// .git/HEAD および refs から直接ブランチ名と HEAD SHA を取得 (高速: 0 プロセス)
+fn get_branch_and_sha_fast(repo_path: &Path) -> (Option<String>, Option<String>) {
+    let git_dir = repo_path.join(".git");
+    let head_path = git_dir.join("HEAD");
+    let mut current_branch = None;
+    let mut head_sha = None;
+
+    if let Ok(head_content) = std::fs::read_to_string(&head_path) {
+        let head_trimmed = head_content.trim();
+        if let Some(ref_path) = head_trimmed.strip_prefix("ref:") {
+            let ref_trimmed = ref_path.trim();
+            if let Some(branch) = ref_trimmed.strip_prefix("refs/heads/") {
+                current_branch = Some(branch.to_string());
+            } else {
+                current_branch = Some(ref_trimmed.to_string());
+            }
+
+            // 1. ルーズrefからSHAを取得
+            let direct_ref = git_dir.join(ref_trimmed);
+            if let Ok(sha_content) = std::fs::read_to_string(&direct_ref) {
+                let s = sha_content.trim();
+                if s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                    head_sha = Some(s.to_string());
+                }
+            }
+
+            // 2. packed-refs からSHAを取得 (ルーズrefにない場合)
+            if head_sha.is_none() {
+                let packed_path = git_dir.join("packed-refs");
+                if let Ok(packed_content) = std::fs::read_to_string(&packed_path) {
+                    for line in packed_content.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                            continue;
+                        }
+                        if let Some((sha, name)) = trimmed.split_once(' ') {
+                            if name.trim() == ref_trimmed && sha.trim().len() == 40 && sha.trim().chars().all(|c| c.is_ascii_hexdigit()) {
+                                head_sha = Some(sha.trim().to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if head_trimmed.len() == 40 && head_trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            // デタッチドHEAD (HEADに直接40桁SHAが記載)
+            head_sha = Some(head_trimmed.to_string());
+        }
+    }
+
+    (current_branch, head_sha)
+}
+
 /// リポジトリの変更ファイルまたは .git の最終更新日時を取得
 fn get_repo_last_modified(repo_path: &Path, status_raw: &str) -> Option<String> {
     use chrono::{DateTime, Local};
@@ -156,7 +274,7 @@ fn get_repo_last_modified(repo_path: &Path, status_raw: &str) -> Option<String> 
 
     if !status_raw.trim().is_empty() {
         for line in status_raw.lines() {
-            if line.len() < 3 {
+            if line.len() < 3 || line.starts_with("##") {
                 continue;
             }
             let rel_path_part = line[3..].trim();
@@ -242,6 +360,9 @@ fn parse_git_status(status_output: &str) -> (String, bool, bool) {
     let mut has_modified = false;
 
     for line in status_output.lines() {
+        if line.starts_with("##") {
+            continue;
+        }
         if line.starts_with("??") {
             has_untracked = true;
         } else if !line.trim().is_empty() {
@@ -282,5 +403,51 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "offline-repo");
         assert_eq!(result[0].git_status_summary, "Offline");
+    }
+
+    #[test]
+    fn test_parse_git_status_with_branch_line() {
+        // ブランチヘッダー付きの Clean
+        let clean_output = "## main...origin/main\n";
+        let (summary, has_untracked, is_dirty) = parse_git_status(clean_output);
+        assert_eq!(summary, "Clean");
+        assert!(!has_untracked);
+        assert!(!is_dirty);
+
+        // ブランチヘッダー付きの Modified & Untracked
+        let dirty_output = "## feature/test\n M src/main.rs\n?? new_file.txt\n";
+        let (summary, has_untracked, is_dirty) = parse_git_status(dirty_output);
+        assert_eq!(summary, "Modified & Untracked");
+        assert!(has_untracked);
+        assert!(is_dirty);
+    }
+
+    #[test]
+    fn test_fast_git_metadata_parsers() {
+        let temp_dir = std::env::temp_dir().join(format!("repoharbor_git_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let git_dir = temp_dir.join(".git");
+        let refs_dir = git_dir.join("refs").join("heads");
+        std::fs::create_dir_all(&refs_dir).unwrap();
+
+        // 1. .git/config の作成
+        let config_content = "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/example/fast-repo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n";
+        std::fs::write(git_dir.join("config"), config_content).unwrap();
+
+        // 2. .git/HEAD の作成
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/develop\n").unwrap();
+
+        // 3. .git/refs/heads/develop の作成
+        let fake_sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+        std::fs::write(refs_dir.join("develop"), format!("{}\n", fake_sha)).unwrap();
+
+        // 高速パーサーの検証
+        let remote_url = get_remote_url_fast(&temp_dir);
+        assert_eq!(remote_url, Some("https://github.com/example/fast-repo.git".to_string()));
+
+        let (branch, sha) = get_branch_and_sha_fast(&temp_dir);
+        assert_eq!(branch, Some("develop".to_string()));
+        assert_eq!(sha, Some(fake_sha.to_string()));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -72,54 +72,107 @@ fn parse_date_to_timestamp(date_str: &str) -> Option<i64> {
     None
 }
 
-/// バックアップ先の実在パスを解決 (Repositories/<name> または GitMirror/<name>.bundle/.git)
+struct BackupDirCache {
+    dest_path: Option<std::path::PathBuf>,
+    repositories_entries: std::collections::HashSet<String>,
+    gitmirror_entries: std::collections::HashSet<String>,
+}
+
+impl BackupDirCache {
+    fn new(backup_dest: Option<&str>) -> Self {
+        let dest_str = match backup_dest {
+            Some(s) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                return Self {
+                    dest_path: None,
+                    repositories_entries: std::collections::HashSet::new(),
+                    gitmirror_entries: std::collections::HashSet::new(),
+                }
+            }
+        };
+
+        let dest = std::path::Path::new(dest_str);
+        if !dest.exists() {
+            return Self {
+                dest_path: None,
+                repositories_entries: std::collections::HashSet::new(),
+                gitmirror_entries: std::collections::HashSet::new(),
+            };
+        }
+
+        let mut repositories_entries = std::collections::HashSet::new();
+        if let Ok(rd) = std::fs::read_dir(dest.join("Repositories")) {
+            for entry in rd.flatten() {
+                repositories_entries.insert(entry.file_name().to_string_lossy().to_lowercase());
+            }
+        }
+
+        let mut gitmirror_entries = std::collections::HashSet::new();
+        if let Ok(rd) = std::fs::read_dir(dest.join("GitMirror")) {
+            for entry in rd.flatten() {
+                gitmirror_entries.insert(entry.file_name().to_string_lossy().to_lowercase());
+            }
+        }
+
+        Self {
+            dest_path: Some(dest.to_path_buf()),
+            repositories_entries,
+            gitmirror_entries,
+        }
+    }
+
+    fn resolve_path(&self, name: &str, entry: Option<&BackupStateEntry>) -> Option<String> {
+        let dest = self.dest_path.as_ref()?;
+        let name_lower = name.to_lowercase();
+
+        // 1. entry の repo_dir または bundle を確認
+        if let Some(e) = entry {
+            if let Some(ref r_dir) = e.repo_dir {
+                let p = dest.join(r_dir);
+                if p.exists() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+            if let Some(ref b_file) = e.bundle {
+                let p = dest.join(b_file);
+                if p.exists() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+        }
+
+        // 2. キャッシュされた Repositories フォルダ確認 (メモリO(1))
+        if self.repositories_entries.contains(&name_lower) {
+            let p = dest.join("Repositories").join(name);
+            return Some(p.to_string_lossy().to_string());
+        }
+
+        // 3. キャッシュされた GitMirror フォルダ確認 (メモリO(1))
+        let bundle_name = format!("{}.bundle", name_lower);
+        if self.gitmirror_entries.contains(&bundle_name) {
+            let p = dest.join("GitMirror").join(format!("{}.bundle", name));
+            return Some(p.to_string_lossy().to_string());
+        }
+
+        let git_dir_name = format!("{}.git", name_lower);
+        if self.gitmirror_entries.contains(&git_dir_name) {
+            let p = dest.join("GitMirror").join(format!("{}.git", name));
+            return Some(p.to_string_lossy().to_string());
+        }
+
+        None
+    }
+}
+
+/// バックアップ先の実在パスを解決 (単体呼び出し用互換関数)
+#[allow(dead_code)]
 fn resolve_backup_path(
     backup_dest: Option<&str>,
     name: &str,
     entry: Option<&BackupStateEntry>,
 ) -> Option<String> {
-    let dest_str = backup_dest?.trim();
-    if dest_str.is_empty() {
-        return None;
-    }
-    let dest = std::path::Path::new(dest_str);
-    if !dest.exists() {
-        return None;
-    }
-
-    // 1. entry の repo_dir または bundle を確認
-    if let Some(e) = entry {
-        if let Some(ref r_dir) = e.repo_dir {
-            let p = dest.join(r_dir);
-            if p.exists() {
-                return Some(p.to_string_lossy().to_string());
-            }
-        }
-        if let Some(ref b_file) = e.bundle {
-            let p = dest.join(b_file);
-            if p.exists() {
-                return Some(p.to_string_lossy().to_string());
-            }
-        }
-    }
-
-    // 2. 既定フォルダ・ファイルのフォールバック確認
-    let repo_folder = dest.join("Repositories").join(name);
-    if repo_folder.exists() {
-        return Some(repo_folder.to_string_lossy().to_string());
-    }
-
-    let bundle_file = dest.join("GitMirror").join(format!("{}.bundle", name));
-    if bundle_file.exists() {
-        return Some(bundle_file.to_string_lossy().to_string());
-    }
-
-    let git_mirror = dest.join("GitMirror").join(format!("{}.git", name));
-    if git_mirror.exists() {
-        return Some(git_mirror.to_string_lossy().to_string());
-    }
-
-    None
+    let cache = BackupDirCache::new(backup_dest);
+    cache.resolve_path(name, entry)
 }
 
 /// リポジトリの照合とステータス判定
@@ -130,6 +183,7 @@ pub fn match_repositories(
     backup_dest: Option<&str>,
 ) -> Vec<MatchedRepo> {
     let mut matched_map: HashMap<String, MatchedRepo> = HashMap::new();
+    let dir_cache = BackupDirCache::new(backup_dest);
 
     // 1. GitHub リポジトリの登録
     for gh in github_repos {
@@ -142,7 +196,7 @@ pub fn match_repositories(
         } else {
             RepoSyncStatus::RemoteOnly
         };
-        let backup_path = resolve_backup_path(backup_dest, &gh.name, backup_entry);
+        let backup_path = dir_cache.resolve_path(&gh.name, backup_entry);
 
         matched_map.insert(
             key.clone(),
@@ -199,7 +253,7 @@ pub fn match_repositories(
         let backup_entry = find_backup_entry(backup_state, &local.name, owner.as_deref());
         let last_backup = backup_entry.and_then(|s| s.last_backup.clone());
         let last_sha = backup_entry.and_then(|s| s.head.clone());
-        let backup_path = resolve_backup_path(backup_dest, &local.name, backup_entry);
+        let backup_path = dir_cache.resolve_path(&local.name, backup_entry);
 
         if let Some(key) = matched_key {
             // 両方に存在

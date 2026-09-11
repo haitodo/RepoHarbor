@@ -19,6 +19,7 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
         std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
         let old = parent.join(format!(".{name}.{nonce}.old"));
         let had_old = path.exists();
         if had_old {
