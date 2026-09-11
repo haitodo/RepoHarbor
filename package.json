@@ -1,6 +1,7 @@
 {
   "name": "repo-harbor",
   "version": "0.1.0",
+  "packageManager": "pnpm@12.3.4",
   "description": "",
   "type": "module",
   "scripts": {
