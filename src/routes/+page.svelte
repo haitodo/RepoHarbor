@@ -37,7 +37,9 @@
   let logs: string[] = [];
 
   let searchQuery: string = '';
-  let isScanning: boolean = false;
+  let isScanningLocal: boolean = false;
+  let isScanningGithub: boolean = false;
+  $: isScanning = isScanningLocal || isScanningGithub;
   let isBackingUp: boolean = false;
   let isDriveConnected: boolean = true;
   let isSettingsOpen: boolean = false;
@@ -81,14 +83,13 @@
     await loadSettings();
     await loadLocalCache();
 
-    const tasks: Promise<any>[] = [];
-    if (localRepos.length === 0) {
-      tasks.push(handleScanLocal());
-    }
+    const tasks: Promise<any>[] = [
+      handleScanLocal(),
+      checkCustomTargetsStatus()
+    ];
     if (config.githubToken) {
       tasks.push(handleFetchGithub());
     }
-    tasks.push(checkCustomTargetsStatus());
 
     await Promise.allSettled(tasks);
     await rematch();
@@ -160,8 +161,8 @@
   }
 
   async function handleScanLocal() {
-    if (isScanning) return;
-    isScanning = true;
+    if (isScanningLocal) return;
+    isScanningLocal = true;
     try {
       localRepos = await invoke<LocalRepo[]>('scan_local', { paths: config.scanPaths });
       await rematch();
@@ -174,13 +175,13 @@
     } catch (e) {
       showToast(`ローカル探査エラー: ${e}`, 'error');
     } finally {
-      isScanning = false;
+      isScanningLocal = false;
     }
   }
 
   async function handleFetchGithub() {
-    if (isScanning) return;
-    isScanning = true;
+    if (isScanningGithub) return;
+    isScanningGithub = true;
     try {
       githubRepos = await invoke<GitHubRepo[]>('fetch_github', {
         token: config.githubToken || null,
@@ -192,7 +193,7 @@
     } catch (e: any) {
       showToast(`GitHub取得失敗: ${e}`, 'error');
     } finally {
-      isScanning = false;
+      isScanningGithub = false;
     }
   }
 
