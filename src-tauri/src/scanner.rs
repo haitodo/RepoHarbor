@@ -47,33 +47,25 @@ pub fn scan_local_repositories_with_cache(
                 if !e.file_type().is_dir() {
                     return true;
                 }
-                let name = e.file_name().to_string_lossy();
-                let lower = name.to_lowercase();
-                // .git フォルダの内部は再帰走査しない
-                if lower == ".git" {
-                    return false;
+                const SKIP_DIRS: &[&str] = &[
+                    "node_modules", "target", ".venv", "venv", "vendor", ".cargo", ".rustup",
+                    "$recycle.bin", "system volume information", ".idea", ".vscode", "dist",
+                    "build", "out", ".next", ".nuxt", "bin", "obj", "tmp", "temp",
+                ];
+                if let Some(s) = e.file_name().to_str() {
+                    // .git フォルダの内部は再帰走査しない (ゼロアロケーション判定)
+                    if s.eq_ignore_ascii_case(".git") {
+                        return false;
+                    }
+                    // 依存関係やビルド生成物、システム・エディタフォルダは走査スキップ
+                    !SKIP_DIRS.iter().any(|&skip| s.eq_ignore_ascii_case(skip))
+                } else {
+                    let name = e.file_name().to_string_lossy();
+                    if name.eq_ignore_ascii_case(".git") {
+                        return false;
+                    }
+                    !SKIP_DIRS.iter().any(|&skip| name.eq_ignore_ascii_case(skip))
                 }
-                // 依存関係やビルド生成物、システム・エディタフォルダは走査スキップ
-                !(lower == "node_modules"
-                    || lower == "target"
-                    || lower == ".venv"
-                    || lower == "venv"
-                    || lower == "vendor"
-                    || lower == ".cargo"
-                    || lower == ".rustup"
-                    || lower == "$recycle.bin"
-                    || lower == "system volume information"
-                    || lower == ".idea"
-                    || lower == ".vscode"
-                    || lower == "dist"
-                    || lower == "build"
-                    || lower == "out"
-                    || lower == ".next"
-                    || lower == ".nuxt"
-                    || lower == "bin"
-                    || lower == "obj"
-                    || lower == "tmp"
-                    || lower == "temp")
             });
 
         let mut it = walker;

@@ -126,6 +126,12 @@
     return true;
   });
 
+  function getTimestamp(dateStr: string | null | undefined): number {
+    if (!dateStr) return 0;
+    const time = Date.parse(dateStr);
+    return Number.isNaN(time) ? 0 : time;
+  }
+
   // ソート処理
   $: sortedRepos = [...filteredRepos].sort((a, b) => {
     switch (sortBy) {
@@ -134,16 +140,22 @@
       case 'needs-backup':
         if (a.needsBackup !== b.needsBackup) return a.needsBackup ? -1 : 1;
         return a.name.localeCompare(b.name);
-      case 'backup-desc':
-        if (!a.lastBackup && !b.lastBackup) return a.name.localeCompare(b.name);
-        if (!a.lastBackup) return 1;
-        if (!b.lastBackup) return -1;
-        return new Date(b.lastBackup).getTime() - new Date(a.lastBackup).getTime();
-      case 'backup-asc':
-        if (!a.lastBackup && !b.lastBackup) return a.name.localeCompare(b.name);
-        if (!a.lastBackup) return -1;
-        if (!b.lastBackup) return 1;
-        return new Date(a.lastBackup).getTime() - new Date(b.lastBackup).getTime();
+      case 'backup-desc': {
+        const timeA = a.lastBackup ? getTimestamp(a.lastBackup) : 0;
+        const timeB = b.lastBackup ? getTimestamp(b.lastBackup) : 0;
+        if (timeA === 0 && timeB === 0) return a.name.localeCompare(b.name);
+        if (timeA === 0) return 1;
+        if (timeB === 0) return -1;
+        return timeB - timeA;
+      }
+      case 'backup-asc': {
+        const timeA = a.lastBackup ? getTimestamp(a.lastBackup) : 0;
+        const timeB = b.lastBackup ? getTimestamp(b.lastBackup) : 0;
+        if (timeA === 0 && timeB === 0) return a.name.localeCompare(b.name);
+        if (timeA === 0) return -1;
+        if (timeB === 0) return 1;
+        return timeA - timeB;
+      }
       default: return 0;
     }
   });
@@ -155,16 +167,22 @@
       case 'needs-backup':
         if (a.needsBackup !== b.needsBackup) return a.needsBackup ? -1 : 1;
         return a.name.localeCompare(b.name);
-      case 'backup-desc':
-        if (!a.lastBackup && !b.lastBackup) return a.name.localeCompare(b.name);
-        if (!a.lastBackup) return 1;
-        if (!b.lastBackup) return -1;
-        return new Date(b.lastBackup).getTime() - new Date(a.lastBackup).getTime();
-      case 'backup-asc':
-        if (!a.lastBackup && !b.lastBackup) return a.name.localeCompare(b.name);
-        if (!a.lastBackup) return -1;
-        if (!b.lastBackup) return 1;
-        return new Date(a.lastBackup).getTime() - new Date(b.lastBackup).getTime();
+      case 'backup-desc': {
+        const timeA = a.lastBackup ? getTimestamp(a.lastBackup) : 0;
+        const timeB = b.lastBackup ? getTimestamp(b.lastBackup) : 0;
+        if (timeA === 0 && timeB === 0) return a.name.localeCompare(b.name);
+        if (timeA === 0) return 1;
+        if (timeB === 0) return -1;
+        return timeB - timeA;
+      }
+      case 'backup-asc': {
+        const timeA = a.lastBackup ? getTimestamp(a.lastBackup) : 0;
+        const timeB = b.lastBackup ? getTimestamp(b.lastBackup) : 0;
+        if (timeA === 0 && timeB === 0) return a.name.localeCompare(b.name);
+        if (timeA === 0) return -1;
+        if (timeB === 0) return 1;
+        return timeA - timeB;
+      }
       default: return 0;
     }
   });

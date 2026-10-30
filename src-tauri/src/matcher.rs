@@ -5,22 +5,45 @@ use crate::models::{
 use chrono::TimeZone;
 use std::collections::HashMap;
 
-/// `BackupStateMap` からリポジトリ情報を柔軟に検索 (owner/name 優先、大文字小文字無視)
+/// 大文字小文字無視の高速ルックアップ用インデックス ($O(1)$ ハッシュ検索)
+pub struct BackupStateIndex<'a> {
+    by_lower_key: HashMap<String, &'a BackupStateEntry>,
+}
+
+impl<'a> BackupStateIndex<'a> {
+    pub fn new(backup_state: &'a BackupStateMap) -> Self {
+        let mut by_lower_key = HashMap::with_capacity(backup_state.len() * 2);
+        for (k, entry) in backup_state {
+            by_lower_key.insert(k.to_lowercase(), entry);
+        }
+        Self { by_lower_key }
+    }
+
+    #[inline]
+    pub fn find(&self, name: &str, owner: Option<&str>) -> Option<&'a BackupStateEntry> {
+        let name_lower = name.to_lowercase();
+        if let Some(owner_str) = owner {
+            let full_key = format!("{}/{}", owner_str.to_lowercase(), name_lower);
+            if let Some(entry) = self.by_lower_key.get(&full_key) {
+                return Some(*entry);
+            }
+        }
+        self.by_lower_key.get(&name_lower).copied()
+    }
+}
+
+/// `BackupStateMap` からリポジトリ情報を柔軟に検索 (owner/name 優先、大文字小文字無視、単体互換用)
+#[allow(dead_code)]
 fn find_backup_entry<'a>(
     backup_state: &'a BackupStateMap,
     name: &str,
     owner: Option<&str>,
 ) -> Option<&'a BackupStateEntry> {
-    // 1. owner/name で完全一致 -> 大文字小文字無視
+    // 1. owner/name で完全一致
     if let Some(owner_str) = owner {
         let full_key = format!("{}/{}", owner_str, name);
         if let Some(entry) = backup_state.get(&full_key) {
             return Some(entry);
-        }
-        for (k, entry) in backup_state {
-            if k.eq_ignore_ascii_case(&full_key) {
-                return Some(entry);
-            }
         }
     }
 
@@ -29,14 +52,8 @@ fn find_backup_entry<'a>(
         return Some(entry);
     }
 
-    // 3. name で大文字小文字無視
-    for (k, entry) in backup_state {
-        if k.eq_ignore_ascii_case(name) {
-            return Some(entry);
-        }
-    }
-
-    None
+    // 3. 大文字小文字無視インデックスによる O(1) 解決
+    BackupStateIndex::new(backup_state).find(name, owner)
 }
 
 /// 日時文字列を Unix timestamp (秒) に柔軟に変換
@@ -182,13 +199,15 @@ pub fn match_repositories(
     backup_state: &BackupStateMap,
     backup_dest: Option<&str>,
 ) -> Vec<MatchedRepo> {
-    let mut matched_map: HashMap<String, MatchedRepo> = HashMap::new();
+    let mut matched_map: HashMap<String, MatchedRepo> = HashMap::with_capacity(github_repos.len() + local_repos.len());
+    let mut name_to_key: HashMap<String, String> = HashMap::with_capacity(github_repos.len());
     let dir_cache = BackupDirCache::new(backup_dest);
+    let backup_index = BackupStateIndex::new(backup_state);
 
     // 1. GitHub リポジトリの登録
     for gh in github_repos {
         let key = format!("{}/{}", gh.owner.to_lowercase(), gh.name.to_lowercase());
-        let backup_entry = find_backup_entry(backup_state, &gh.name, Some(&gh.owner));
+        let backup_entry = backup_index.find(&gh.name, Some(&gh.owner));
         let last_backup = backup_entry.and_then(|s| s.last_backup.clone());
         let needs_backup = check_github_needs_backup(last_backup.as_deref(), &gh.updated_at);
         let status = if needs_backup {
@@ -197,6 +216,8 @@ pub fn match_repositories(
             RepoSyncStatus::RemoteOnly
         };
         let backup_path = dir_cache.resolve_path(&gh.name, backup_entry);
+
+        name_to_key.insert(gh.name.to_lowercase(), key.clone());
 
         matched_map.insert(
             key.clone(),
@@ -236,13 +257,10 @@ pub fn match_repositories(
             }
         }
 
-        // リモートURLで一致しない場合は名前だけで一致判定を試行
+        // リモートURLで一致しない場合は名前だけで一致判定を試行 ($O(1) ルックアップ)
         if matched_key.is_none() {
-            for (key, repo) in matched_map.iter() {
-                if repo.name.eq_ignore_ascii_case(&local.name) {
-                    matched_key = Some(key.clone());
-                    break;
-                }
+            if let Some(key) = name_to_key.get(&local.name.to_lowercase()) {
+                matched_key = Some(key.clone());
             }
         }
 
@@ -250,7 +268,7 @@ pub fn match_repositories(
             .as_ref()
             .and_then(|owner_repo| owner_repo.split('/').next().map(|s| s.to_string()));
 
-        let backup_entry = find_backup_entry(backup_state, &local.name, owner.as_deref());
+        let backup_entry = backup_index.find(&local.name, owner.as_deref());
         let last_backup = backup_entry.and_then(|s| s.last_backup.clone());
         let last_sha = backup_entry.and_then(|s| s.head.clone());
         let backup_path = dir_cache.resolve_path(&local.name, backup_entry);
