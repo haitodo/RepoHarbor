@@ -1,5 +1,7 @@
 import { defineConfig } from "vite";
 import { sveltekit } from "@sveltejs/kit/vite";
+import adapter from "@sveltejs/adapter-static";
+import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -33,7 +35,7 @@ function optimizeLucideImports() {
         (id.endsWith(".svelte") || id.endsWith(".ts") || id.endsWith(".js"))
       ) {
         if (code.includes("lucide-svelte")) {
-          return code.replace(
+          const transformed = code.replace(
             /import\s*\{([^}]+)\}\s*from\s*['"]lucide-svelte['"];?/g,
             (_match, imports) => {
               /** @type {string[]} */
@@ -51,6 +53,9 @@ function optimizeLucideImports() {
                 .join("\n");
             }
           );
+          if (transformed !== code) {
+            return { code: transformed, map: null };
+          }
         }
       }
       return null;
@@ -60,7 +65,15 @@ function optimizeLucideImports() {
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [optimizeLucideImports(), await sveltekit()],
+  plugins: [
+    optimizeLucideImports(),
+    await sveltekit({
+      preprocess: vitePreprocess(),
+      adapter: adapter({
+        fallback: "index.html",
+      }),
+    }),
+  ],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

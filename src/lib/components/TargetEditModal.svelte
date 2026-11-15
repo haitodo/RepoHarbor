@@ -19,7 +19,7 @@
     Check,
     Sparkles
   } from 'lucide-svelte';
-  import type { CustomBackupTarget, FileInfo } from '$lib/types';
+  import type { CustomBackupTarget, FileInfo } from '#lib/types.ts';
 
   export let isOpen: boolean = false;
   export let target: CustomBackupTarget | null = null;

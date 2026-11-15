@@ -13,7 +13,7 @@
     HardDrive,
     Database
   } from 'lucide-svelte';
-  import type { CustomBackupTarget } from '$lib/types';
+  import type { CustomBackupTarget } from '#lib/types.ts';
 
   export let target: CustomBackupTarget;
   export let onBackup: (target: CustomBackupTarget) => void;

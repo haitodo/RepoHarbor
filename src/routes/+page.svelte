@@ -2,12 +2,12 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-  import Header from '$lib/components/Header.svelte';
-  import RepoList from '$lib/components/RepoList.svelte';
-  import SettingsModal from '$lib/components/SettingsModal.svelte';
-  import TargetEditModal from '$lib/components/TargetEditModal.svelte';
-  import LogViewerModal from '$lib/components/LogViewerModal.svelte';
-  import BackupProgressBanner from '$lib/components/BackupProgressBanner.svelte';
+  import Header from '#lib/components/Header.svelte';
+  import RepoList from '#lib/components/RepoList.svelte';
+  import SettingsModal from '#lib/components/SettingsModal.svelte';
+  import TargetEditModal from '#lib/components/TargetEditModal.svelte';
+  import LogViewerModal from '#lib/components/LogViewerModal.svelte';
+  import BackupProgressBanner from '#lib/components/BackupProgressBanner.svelte';
   import type { 
     AppConfig, 
     MatchedRepo, 
@@ -16,7 +16,7 @@
     BackupResult, 
     BackupProgressPayload,
     CustomBackupTarget
-  } from '$lib/types';
+  } from '#lib/types.ts';
   import '../app.css';
 
   let config: AppConfig = {

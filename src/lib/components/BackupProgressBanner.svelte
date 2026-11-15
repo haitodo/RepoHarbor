@@ -1,6 +1,6 @@
 <script lang="ts">
   import { RefreshCw, CheckCircle, AlertCircle, X, Zap, Copy, FileCheck } from 'lucide-svelte';
-  import type { BackupProgressPayload } from '$lib/types';
+  import type { BackupProgressPayload } from '#lib/types.ts';
 
   export let progress: BackupProgressPayload;
   export let onClose: () => void;

@@ -1,6 +1,6 @@
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
-import type { MatchedRepo } from '$lib/types';
+import type { MatchedRepo } from '#lib/types.ts';
 
 /**
  * リポジトリ情報から GitHub の Web URL を取得する

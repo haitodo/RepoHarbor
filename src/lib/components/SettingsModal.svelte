@@ -1,8 +1,8 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { openGithubUrl } from '$lib/utils';
+  import { openGithubUrl } from '#lib/utils.ts';
   import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Terminal, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info, Tag, RotateCcw } from 'lucide-svelte';
-  import type { AppConfig } from '$lib/types';
+  import type { AppConfig } from '#lib/types.ts';
 
   export let config: AppConfig;
   export let isOpen: boolean = false;

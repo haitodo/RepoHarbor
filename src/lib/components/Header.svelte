@@ -13,7 +13,7 @@
     FilePlus,
     Layers
   } from 'lucide-svelte';
-  import type { MatchedRepo, CustomBackupTarget } from '$lib/types';
+  import type { MatchedRepo, CustomBackupTarget } from '#lib/types.ts';
 
   export let repos: MatchedRepo[] = [];
   export let customTargets: CustomBackupTarget[] = [];

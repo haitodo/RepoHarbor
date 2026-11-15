@@ -3,7 +3,7 @@
   import RepoTableRow from './RepoTableRow.svelte';
   import CustomTargetCard from './CustomTargetCard.svelte';
   import CustomTargetTableRow from './CustomTargetTableRow.svelte';
-  import type { MatchedRepo, CustomBackupTarget, SortOption } from '$lib/types';
+  import type { MatchedRepo, CustomBackupTarget, SortOption } from '#lib/types.ts';
   import { 
     Layers, 
     LayoutGrid, 

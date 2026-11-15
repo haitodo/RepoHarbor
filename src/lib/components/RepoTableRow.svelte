@@ -12,8 +12,8 @@
     Play,
     RefreshCw
   } from 'lucide-svelte';
-  import { getGithubUrl, openGithubUrl } from '$lib/utils';
-  import type { MatchedRepo } from '$lib/types';
+  import { getGithubUrl, openGithubUrl } from '#lib/utils.ts';
+  import type { MatchedRepo } from '#lib/types.ts';
 
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
