@@ -17,10 +17,10 @@
   },
   "license": "MIT",
   "dependencies": {
+    "@lucide/svelte": "^1.73.0",
     "@tauri-apps/api": "^2.12.4",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "@tauri-apps/plugin-window-state": "^2.5.0",
-    "lucide-svelte": "^1.0.1"
+    "@tauri-apps/plugin-window-state": "^2.5.0"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^4.0.1",

@@ -21,7 +21,7 @@ function toKebabCase(str) {
 }
 
 /**
- * lucide-svelte のバレルインポートを個別アイコンへの直接インポートに変換する Vite プラグイン
+ * @lucide/svelte のバレルインポートを個別アイコンへの直接インポートに変換する Vite プラグイン
  * 全1500+アイコンの読み込み・トランスパイルを防ぎ、ビルド時間とメモリ消費を劇的に改善する
  * @returns {import('vite').Plugin}
  */
@@ -34,9 +34,9 @@ function optimizeLucideImports() {
         !id.includes("node_modules") &&
         (id.endsWith(".svelte") || id.endsWith(".ts") || id.endsWith(".js"))
       ) {
-        if (code.includes("lucide-svelte")) {
+        if (code.includes("@lucide/svelte")) {
           const transformed = code.replace(
-            /import\s*\{([^}]+)\}\s*from\s*['"]lucide-svelte['"];?/g,
+            /import\s*\{([^}]+)\}\s*from\s*['"]@lucide\/svelte['"];?/g,
             (_match, imports) => {
               /** @type {string[]} */
               const items = imports
@@ -48,7 +48,7 @@ function optimizeLucideImports() {
                   const [orig, alias] = item.split(/\s+as\s+/).map((/** @type {string} */ s) => s.trim());
                   const localName = alias || orig;
                   const kebab = toKebabCase(orig);
-                  return `import ${localName} from 'lucide-svelte/icons/${kebab}';`;
+                  return `import ${localName} from '@lucide/svelte/icons/${kebab}';`;
                 })
                 .join("\n");
             }

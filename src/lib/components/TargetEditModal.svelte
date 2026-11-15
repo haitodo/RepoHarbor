@@ -18,7 +18,7 @@
     Trash2,
     Check,
     Sparkles
-  } from 'lucide-svelte';
+  } from '@lucide/svelte';
   import type { CustomBackupTarget, FileInfo } from '#lib/types.ts';
 
   export let isOpen: boolean = false;

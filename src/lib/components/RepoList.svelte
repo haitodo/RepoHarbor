@@ -17,7 +17,7 @@
     FilePlus,
     FolderSearch,
     Tag
-  } from 'lucide-svelte';
+  } from '@lucide/svelte';
 
   export let repos: MatchedRepo[] = [];
   export let customTargets: CustomBackupTarget[] = [];

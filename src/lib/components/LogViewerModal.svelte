@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { X, RefreshCw, Terminal, Copy, Check, Filter } from 'lucide-svelte';
+  import { X, RefreshCw, Terminal, Copy, Check, Filter } from '@lucide/svelte';
 
   export let logs: string[] = [];
   export let isOpen: boolean = false;

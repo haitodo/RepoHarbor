@@ -11,7 +11,7 @@
     ExternalLink,
     Play,
     RefreshCw
-  } from 'lucide-svelte';
+  } from '@lucide/svelte';
   import { getGithubUrl, openGithubUrl } from '#lib/utils.ts';
   import type { MatchedRepo } from '#lib/types.ts';
 

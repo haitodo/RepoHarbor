@@ -12,7 +12,7 @@
     FolderPlus,
     FilePlus,
     Layers
-  } from 'lucide-svelte';
+  } from '@lucide/svelte';
   import type { MatchedRepo, CustomBackupTarget } from '#lib/types.ts';
 
   export let repos: MatchedRepo[] = [];
