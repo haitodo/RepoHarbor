@@ -257,7 +257,7 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
   text-align: left;
 }
 
-/* The target name takes the remaining width. Paths and details get a smaller share. */
+/* In compact tables the target name gets the space left by the other columns. */
 .repo-table col.col-select { width: 26px; }
 .repo-table col.col-status { width: 5.5rem; }
 .repo-table col.col-type { width: 8%; }
@@ -328,8 +328,12 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
 }
 .repo-table .action-buttons button:focus-visible { outline-offset: -2px; }
 
+@container library (min-width: 1080px) {
+  .repo-table col.col-name { width: clamp(18rem, 20cqi, 24rem); }
+  .repo-table col.col-path { width: auto; }
+}
 @container library (min-width: 1600px) {
-  .repo-table col.col-type, .repo-table col.col-path { width: 8rem; }
+  .repo-table col.col-type { width: 8rem; }
   .repo-table col.col-source { width: 9rem; }
   .repo-table col.col-details { width: 7rem; }
 }

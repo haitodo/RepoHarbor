@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use uuid::Uuid;
 
+const FOLDER_ID_LEN: usize = 24;
+
 pub fn github_repo(url: Option<&str>) -> Option<String> {
     parse_owner_repo_from_url(url?).map(|name| name.to_lowercase())
 }
@@ -20,21 +22,25 @@ pub fn recorded_folder(entry: &BackupStateEntry) -> Option<&str> {
     valid_file_name(name).then_some(name)
 }
 
-fn label(repo: &MatchedRepo) -> String {
-    let name = repo
-        .local_path
-        .as_deref()
-        .and_then(|path| Path::new(path).file_name()?.to_str())
-        .unwrap_or(&repo.name);
+fn storage_label(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric() || "-_.".contains(*c))
         .take(36)
         .collect()
 }
 
+fn label(repo: &MatchedRepo) -> String {
+    let name = repo
+        .local_path
+        .as_deref()
+        .and_then(|path| Path::new(path).file_name()?.to_str())
+        .unwrap_or(&repo.name);
+    storage_label(name)
+}
+
 pub fn mirror_folder(repo: &MatchedRepo) -> String {
     let digest = format!("{:x}", Sha256::digest(repo.id.as_bytes()));
-    format!("{}-{}", label(repo), &digest[..24])
+    format!("{}-{}", label(repo), &digest[..FOLDER_ID_LEN])
 }
 
 /// A folder belongs to one backup even when its worktree is moved or renamed.
@@ -49,6 +55,7 @@ pub fn available_backups(state: &BackupStateMap, locals: &[LocalRepo]) -> Vec<Ex
         sources.push((
             id,
             local.name.to_lowercase(),
+            storage_label(&local.name).to_lowercase(),
             github_repo(local.remote_url.as_deref()),
         ));
     }
@@ -75,16 +82,39 @@ pub fn available_backups(state: &BackupStateMap, locals: &[LocalRepo]) -> Vec<Ex
             .or_else(|| key.strip_prefix("worktree:"));
         let previous_name = previous_path
             .and_then(|p| p.rsplit(['/', '\\']).next())
-            .unwrap_or(folder)
-            .to_lowercase();
+            .map(str::to_lowercase);
         let folder_name = folder.to_lowercase();
+        let folder_label = folder_name
+            .rsplit_once('-')
+            .filter(|(_, id)| {
+                id.len() == FOLDER_ID_LEN && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .map(|(label, _)| label);
+        let stored_remote = entry.github_repo.as_deref().map(str::to_lowercase);
+        let stored_names = [
+            Some(folder_name.as_str()),
+            folder_label,
+            previous_name.as_deref(),
+            stored_remote
+                .as_deref()
+                .and_then(|r| r.split_once('/').map(|(_, name)| name)),
+        ];
         let suggested_for = sources
             .iter()
-            .filter(|(_, name, remote)| match (&entry.github_repo, remote) {
-                (Some(old), Some(new)) => old == new,
-                _ => name == &previous_name || name == &folder_name,
+            .filter(|(_, name, label, remote)| {
+                match (stored_remote.as_deref(), remote.as_deref()) {
+                    (Some(old), Some(new)) => old == new,
+                    _ => {
+                        stored_names.contains(&Some(name.as_str()))
+                            || folder_label == Some(label.as_str())
+                            || remote
+                                .as_deref()
+                                .and_then(|r| r.split_once('/'))
+                                .is_some_and(|(_, slug)| stored_names.contains(&Some(slug)))
+                    }
+                }
             })
-            .map(|(id, _, _)| id.clone())
+            .map(|(id, ..)| id.clone())
             .collect();
         candidates.push(ExistingBackup {
             state_key: key.clone(),
@@ -159,7 +189,7 @@ pub fn bind_backup(
         }
         _ => {
             let id = Uuid::new_v4().simple().to_string();
-            let mut folder = format!("{}-{}", label(repo), &id[..24]);
+            let mut folder = format!("{}-{}", label(repo), &id[..FOLDER_ID_LEN]);
             if !valid_file_name(&folder) {
                 folder.insert(0, '_');
             }
@@ -185,10 +215,9 @@ mod tests {
     use super::*;
     use crate::matcher::match_repositories;
 
-    #[test]
-    fn legacy_folders_require_a_choice_and_an_active_worktree_keeps_its_own_backup() {
-        let local = |path: &str| LocalRepo {
-            name: "BookWeave".into(),
+    fn local(path: &str) -> LocalRepo {
+        LocalRepo {
+            name: path.rsplit('/').next().unwrap().into(),
             path: path.into(),
             remote_url: None,
             head_sha: None,
@@ -199,17 +228,64 @@ mod tests {
             last_modified: None,
             worktree_version: None,
             refs_version: None,
-        };
-        let old = local("first/BookWeave");
-        let moved = local("second/BookWeave");
-        let old_key = local_id(&old.path);
-        let old_folder = "BookWeave-b80be749c4ab0f1b3f3723fc";
-        let record = |name: &str| BackupStateEntry {
+        }
+    }
+
+    fn record(name: &str) -> BackupStateEntry {
+        BackupStateEntry {
             source: "Local".into(),
             repo_dir: Some(format!("Repositories/{name}")),
             bundle: Some(format!("GitMirror/{name}.bundle")),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn handover_suggestions_match_names_and_ids_but_distinguish_known_github_owners() {
+        let mut renamed = local("new/local-alias");
+        renamed.remote_url = Some("https://github.com/team/BookWeave.git".into());
+        let mut other = local("new/BookWeave");
+        other.remote_url = Some("https://github.com/another/BookWeave.git".into());
+        let local_only = local("new/projects/bookweave");
+        let ids = [&renamed, &other, &local_only].map(|l| local_id(&l.path));
+        let long_name = local("new/My Book Notes for Editors and Archivists 2025 (draft)");
+        let long_id = local_id(&long_name.path);
+        let legacy = record("BookWeave-b80be749c4ab0f1b3f3723fc");
+        let known = BackupStateEntry {
+            github_repo: Some("Team/BookWeave".into()),
+            ..record("old-alias")
         };
+        let state = BackupStateMap::from([
+            ("legacy".into(), legacy),
+            ("known".into(), known),
+            ("different".into(), record("BookWeave-tools")),
+            ("short".into(), record("BookWeave-1234")),
+            (
+                "truncated".into(),
+                record("MyBookNotesforEditorsandArchivists20-0123456789abcdef01234567"),
+            ),
+        ]);
+        let options = available_backups(&state, &[renamed, other, local_only, long_name]);
+        let candidates = |key: &str| {
+            &options
+                .iter()
+                .find(|b| b.state_key == key)
+                .unwrap()
+                .suggested_for
+        };
+        assert_eq!(candidates("legacy"), &ids);
+        assert_eq!(candidates("known"), &[ids[0].clone(), ids[2].clone()]);
+        assert!(candidates("different").is_empty());
+        assert!(candidates("short").is_empty());
+        assert_eq!(candidates("truncated"), &[long_id]);
+    }
+
+    #[test]
+    fn legacy_folders_require_a_choice_and_an_active_worktree_keeps_its_own_backup() {
+        let old = local("first/BookWeave");
+        let moved = local("second/BookWeave");
+        let old_key = local_id(&old.path);
+        let old_folder = "BookWeave-b80be749c4ab0f1b3f3723fc";
         let mut state = BackupStateMap::from([
             ("BookWeave".into(), record("BookWeave")),
             (old_key.clone(), record(old_folder)),

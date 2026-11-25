@@ -6,12 +6,27 @@
   export let backups: ExistingBackup[];
   export let onChoose: (choice: BackupChoice | null) => void;
 
-  $: suggested = backups.filter(b => b.suggestedFor.includes(repo.id));
-  $: others = backups.filter(b => !b.suggestedFor.includes(repo.id));
-  let showAll = false;
+  // A fresh dialog uses the same candidates as the backup operation, including renamed clones.
+  let query: string | null = null;
   let selected = '';
-  $: selection = backups.find(b => b.folder === selected);
-  $: visible = showAll || !suggested.length ? [...suggested, ...others] : suggested;
+
+  function searchText(value: string) {
+    return value.trim().toLowerCase().replaceAll('\\', '/');
+  }
+
+  function filterBackups(value: string) {
+    query = value;
+    selected = '';
+  }
+
+  $: needle = searchText(query ?? '');
+  $: visible = query === null
+    ? backups.filter(b => b.suggestedFor.includes(repo.id))
+    : backups.filter(b => !needle || [b.folder, b.previousPath, b.githubRepo]
+        .some(value => value && searchText(value).includes(needle)));
+  $: selection = query === null && visible.length === 1
+    ? visible[0]
+    : visible.find(b => b.folder === selected);
 </script>
 
 <svelte:window on:keydown={e => { if (e.key === 'Escape') onChoose(null); }} />
@@ -22,11 +37,17 @@
     <strong class="source">{repo.localPath}</strong>
     {#if repo.backupFolder}<p class="source">現在の保存先　Repositories/{repo.backupFolder}</p>{/if}
     <fieldset>
-      <legend>既存の保存先</legend>
+      <legend>既存の保存先 <span aria-live="polite">（{visible.length} / {backups.length}件）</span></legend>
+      <div class="filter">
+        <input type="text" aria-label="引き継ぎ先を絞り込み" placeholder="保存先名・以前のパス・GitHub 名で検索"
+          value={query ?? repo.name} on:input={e => filterBackups(e.currentTarget.value)} />
+        <button class="btn" disabled={query !== null && !needle} on:click={() => filterBackups('')}>すべて表示</button>
+      </div>
       <div class="choices">
         {#each visible as backup (backup.folder)}
           <label>
-            <input type="radio" name="backup-folder" value={backup.folder} bind:group={selected}>
+            <input type="radio" name="backup-folder" value={backup.folder}
+              checked={selection?.folder === backup.folder} on:change={() => selected = backup.folder}>
             <span>
               <b>Repositories/{backup.folder}</b>
               {#if backup.previousPath}<small>以前のコピー元　{backup.previousPath}</small>{/if}
@@ -34,11 +55,10 @@
               {#if backup.lastBackup}<small>最終保存　{new Date(backup.lastBackup).toLocaleString('ja-JP')}</small>{/if}
             </span>
           </label>
+        {:else}
+          <p class="empty">一致する保存先がありません。</p>
         {/each}
       </div>
-      {#if suggested.length && others.length && !showAll}
-        <button class="btn" on:click={() => showAll = true}>他の保存先も表示 ({others.length})</button>
-      {/if}
     </fieldset>
     <footer>
       <button class="btn" on:click={() => onChoose(null)}>キャンセル</button>
@@ -56,6 +76,9 @@
   .source { font-family: var(--font-mono); }
   fieldset { min-width: 0; border: 0; margin: 6px 0; }
   legend { margin-bottom: 6px; }
+  .filter { display: flex; align-items: center; gap: 8px; }
+  .filter input { min-width: 0; flex: 1; }
+  .empty { padding: 12px 0; }
   .choices { max-height: 40dvh; overflow: auto; margin-bottom: 6px; }
   label { display: flex; align-items: baseline; gap: 10px; border-bottom: 1px solid var(--border-color); padding: 9px 4px; cursor: pointer; }
   small { display: block; }

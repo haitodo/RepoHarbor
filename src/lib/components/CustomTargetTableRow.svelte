@@ -67,11 +67,11 @@
   $: statsLabel = target.isDirectory
     ? (target.lastTotalFiles > 0 ? `${target.lastTotalFiles}件 (${formatBytes(target.lastBytesCopied)})` : '-')
     : (fileCount > 1 ? `${fileCount}ファイル` : '単一ファイル');
-  $: paths = target.sourcePaths?.length ? target.sourcePaths.join('\n') : target.path;
+  $: paths = target.sourcePaths?.length ? target.sourcePaths : [target.path];
   $: categoryLabel = getCategoryLabel(target.category);
   $: savedAt = target.lastBackup ? new Date(target.lastBackup).toLocaleString('ja-JP') : '未保存';
   $: nameTitle = [
-    target.name, target.description, paths,
+    target.name, target.description, paths.join('\n'),
     [typeLabel, categoryLabel, statsLabel].join(' · '),
     target.customDestination && `個別保存先　${target.customDestination}`,
     `最終保存　${savedAt}`
@@ -144,12 +144,8 @@
     {/if}
   </td>
 
-  <td class="col-path" title={paths}>
-    {#if target.sourcePaths && target.sourcePaths.length > 1}
-      <span class="path-text">{target.sourcePaths[0]} 外 {target.sourcePaths.length - 1}件</span>
-    {:else}
-      <span class="path-text">{target.path}</span>
-    {/if}
+  <td class="col-path" title={paths.join('\n')}>
+    <span class="path-text">{paths.join('　·　')}</span>
   </td>
 
   <td class="col-details" title={statsLabel}>
