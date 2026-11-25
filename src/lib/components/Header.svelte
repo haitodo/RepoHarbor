@@ -1,391 +1,455 @@
 <script lang="ts">
-  import { 
-    FolderSearch, 
-    ArchiveRestore, 
-    Settings, 
-    FileText, 
-    Search,
-    RefreshCw, 
-    Terminal,
-    HardDrive,
-    AlertTriangle,
-    FolderPlus,
-    FilePlus,
-    Layers
-  } from '@lucide/svelte';
-  import type { MatchedRepo, CustomBackupTarget } from '#lib/types.ts';
+  import { ArrowRight, ArrowUpRight, CalendarDays, CircleArrowUp, FilePlus2, FolderPlus, FolderSearch, HardDrive, Layers3, PanelLeft, Play, Search, X } from '@lucide/svelte';
+  import type { LibraryView } from '#lib/types.ts';
 
-  export let repos: MatchedRepo[] = [];
-  export let customTargets: CustomBackupTarget[] = [];
-  export let searchQuery: string = '';
-  export let backupDestination: string = '';
-  export let isScanning: boolean = false;
-  export let isBackingUp: boolean = false;
-  export let isDriveConnected: boolean = true;
-  
+  export let active: LibraryView;
+  export let searchQuery: string;
+  export let repoCount: number;
+  export let fileCount: number;
+  export let needed: number;
+  export let backupDestination: string;
+  export let isDriveConnected: boolean;
+  export let isBackingUp: boolean;
+  export let isScanning: boolean;
+  export let needsGlobal: boolean;
   export let onScanLocal: () => void;
-  export let onFetchGithub: () => void;
   export let onBackupAll: () => void;
   export let onOpenSettings: () => void;
-  export let onOpenLogs: () => void;
-  export let onOpenExplorer: ((path: string) => void) | undefined = undefined;
+  export let onOpenExplorer: (path: string) => void;
   export let onAddFolder: () => void;
   export let onAddFile: () => void;
+  export let onNavigate: (view: LibraryView) => void;
 
-  $: totalItems = repos.length + customTargets.length;
-  $: gitNeedsBackup = repos.filter(r => r.needsBackup).length;
-  $: targetNeedsBackup = customTargets.filter(t => t.enabled && t.needsBackup).length;
-  $: totalNeedsBackup = gitNeedsBackup + targetNeedsBackup;
-  $: needsGlobalDrive = gitNeedsBackup > 0 || customTargets.some(t => t.enabled && t.needsBackup && !t.customDestination?.trim());
+  const titles = { all: 'バックアップの概要', git: 'Git リポジトリ', custom: 'ファイル・フォルダ', needed: '要バックアップ' };
+  const today = new Intl.DateTimeFormat('ja-JP', {year:'numeric', month:'long', day:'numeric', weekday:'short'}).format(new Date());
+  $: driveStatus = !backupDestination ? '未設定' : isDriveConnected ? '接続中' : '未接続';
 </script>
 
-<header class="header geek-panel">
-  <div class="brand">
-    <div class="logo-badge">
-      <Terminal size={16} class="accent-icon" />
-    </div>
-    <div class="brand-text">
-      <div class="title-row">
-        <h1>RepoHarbor</h1>
-        <span class="version-tag">v1.1.0</span>
-        <span class="allinone-tag">All in One</span>
+<header>
+  <div class="topbar">
+    <div class="crumb"><PanelLeft size={15}/><span>ワークスペース</span><i>/</i><b>{active === 'all' ? '概要' : titles[active]}</b></div>
+    <label class="search"><Search size={15}/><input type="search" aria-label="バックアップ対象を検索" placeholder="対象を検索" bind:value={searchQuery}/>{#if searchQuery}<button class="btn-icon" title="検索をクリア" on:click={() => searchQuery = ''}><X size={13}/></button>{/if}</label>
+  </div>
+  <div class="heading">
+    <div><p class="date"><CalendarDays size={13}/>{today}</p><h1>{titles[active]}</h1></div>
+    <button class="btn btn-primary run" disabled={isScanning || isBackingUp || !needed || (needsGlobal && !isDriveConnected)} on:click={onBackupAll}
+      title={needsGlobal && !isDriveConnected ? '共通の保存先を接続してください' : '更新が必要な対象をバックアップ'}>
+      <Play size={15}/>{isBackingUp ? 'バックアップ中' : '一括バックアップ'}
+    </button>
+  </div>
+  {#if active === 'all'}
+    <div class="summary">
+      <div class="destination">
+        <div class="drive-art" aria-hidden="true"><div class="disc low"></div><div class="disc high"></div></div>
+        <div class="destination-content">
+          <span class="tile-label"><HardDrive size={16}/>バックアップ先</span>
+          <strong class="drive-name" title={backupDestination}>{backupDestination || '保存先を設定'}</strong>
+          <button class="drive-link" on:click={() => backupDestination && isDriveConnected ? onOpenExplorer(backupDestination) : onOpenSettings()}>
+            {backupDestination && isDriveConnected ? 'フォルダを開く' : '設定を開く'}<ArrowUpRight size={14}/>
+          </button>
+        </div>
+        <span class="status" class:online={backupDestination && isDriveConnected}><i></i>{driveStatus}</span>
       </div>
-      <span class="subtitle">Gitリポジトリ ＆ ファイル・フォルダ 差分バックアップ</span>
-    </div>
-  </div>
-
-  <!-- バックアップ先ドライブ状態インジケーター -->
-  <div class="drive-container">
-    {#if backupDestination && backupDestination.trim()}
-      <button 
-        class="drive-pill" 
-        class:connected={isDriveConnected} 
-        class:disconnected={!isDriveConnected}
-        on:click={() => isDriveConnected && onOpenExplorer && onOpenExplorer(backupDestination)}
-        title={isDriveConnected ? `保存先フォルダを開く: ${backupDestination}` : `未接続: ${backupDestination}`}
-      >
-        <HardDrive size={12} class="drive-icon" />
-        <span class="drive-path">{backupDestination}</span>
-        <span class="status-indicator" class:online={isDriveConnected} title={isDriveConnected ? "ドライブ接続中" : "ドライブ未接続"}>
-          {isDriveConnected ? "接続中" : "未接続"}
-        </span>
+      <div class="metric">
+        <span class="tile-label"><span class="metric-icon lilac"><Layers3 size={17}/></span>登録済みの対象</span>
+        <strong>{repoCount + fileCount}<small>件</small></strong>
+        <span class="detail">Git {repoCount} <i>·</i> ファイル・フォルダ {fileCount}</span>
+      </div>
+      <button class="metric filter-metric" on:click={() => onNavigate('needed')}>
+        <span class="tile-label"><span class="metric-icon amber"><CircleArrowUp size={17}/></span>要バックアップ</span>
+        <strong>{needed}<small>件</small></strong>
+        <span class="detail">対象を確認 <ArrowRight size={13}/></span>
       </button>
-    {:else}
-      <button class="drive-pill not-configured" on:click={onOpenSettings} title="設定画面で保存先を設定してください">
-        <AlertTriangle size={12} class="drive-icon-warn" />
-        <span class="drive-path">保存先未設定</span>
-      </button>
-    {/if}
-  </div>
-
-  <div class="search-container">
-    <Search size={13} class="search-icon" />
-    <input 
-      type="text" 
-      placeholder="対象を検索 (名前, パス, カテゴリ)..." 
-      bind:value={searchQuery}
-    />
-  </div>
-
-  <div class="stats-summary">
-    <div class="stat-pill" title="総バックアップ登録数">
-      <span class="stat-label">全件</span>
-      <span class="stat-val">{totalItems}</span>
     </div>
-    <div class="stat-pill needed" title="要差分バックアップ">
-      <span class="stat-label">要保存</span>
-      <span class="stat-val">{totalNeedsBackup}</span>
-    </div>
-    <div class="stat-pill git" title="Gitリポジトリ">
-      <span class="stat-label">Git</span>
-      <span class="stat-val">{repos.length}</span>
-    </div>
-    <div class="stat-pill files" title="登録ファイル・フォルダ">
-      <span class="stat-label">Files</span>
-      <span class="stat-val">{customTargets.length}</span>
-    </div>
-  </div>
-
-  <div class="actions">
-    <!-- 新規ターゲット追加ボタン群 -->
-    <button class="btn btn-secondary btn-add" on:click={onAddFolder} title="フォルダをバックアップ対象に追加">
-      <FolderPlus size={13} />
-      <span>+ フォルダ</span>
-    </button>
-
-    <button class="btn btn-secondary btn-add" on:click={onAddFile} title="ファイルをバックアップ対象に追加">
-      <FilePlus size={13} />
-      <span>+ ファイル</span>
-    </button>
-
-    <button class="btn btn-secondary" on:click={onScanLocal} disabled={isScanning || isBackingUp} title="ローカルGitリポジトリを再探査">
-      {#if isScanning}
-        <RefreshCw size={13} class="spin" />
-      {:else}
-        <FolderSearch size={13} />
-      {/if}
-      <span>スキャン</span>
-    </button>
-
-    <button class="btn btn-secondary" on:click={onFetchGithub} disabled={isScanning || isBackingUp} title="GitHubからリポジトリ一覧を取得">
-      <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>
-      <span>GitHub</span>
-    </button>
-
-    <button class="btn btn-primary" on:click={onBackupAll} disabled={isScanning || isBackingUp || totalNeedsBackup === 0 || (needsGlobalDrive && !isDriveConnected)} title={(needsGlobalDrive && !isDriveConnected) ? "共通バックアップ先のドライブが未接続です" : "要バックアップの全対象を一括差分保存"}>
-      {#if isBackingUp}
-        <RefreshCw size={13} class="spin" />
-        <span>差分保存中...</span>
-      {:else}
-        <ArchiveRestore size={13} />
-        <span>一括差分保存 ({totalNeedsBackup})</span>
-      {/if}
-    </button>
-
-    <button class="btn-icon" on:click={onOpenLogs} title="実行ログを参照">
-      <FileText size={15} />
-    </button>
-
-    <button class="btn-icon" on:click={onOpenSettings} title="設定を開く">
-      <Settings size={15} />
-    </button>
+  {/if}
+  <div class="quick-actions" aria-label="対象を追加">
+    <button on:click={onScanLocal} disabled={isScanning || isBackingUp}><span class="quick-icon mint"><FolderSearch size={17}/></span>{isScanning ? 'スキャン中' : 'ローカルをスキャン'}<ArrowUpRight size={14} class="arrow"/></button>
+    <button on:click={onAddFolder}><span class="quick-icon gold"><FolderPlus size={17}/></span>フォルダを追加<ArrowUpRight size={14} class="arrow"/></button>
+    <button on:click={onAddFile}><span class="quick-icon blue"><FilePlus2 size={17}/></span>ファイルを追加<ArrowUpRight size={14} class="arrow"/></button>
   </div>
 </header>
 
 <style>
-  .header {
+  .topbar, .crumb, .search, .heading, .date, .tile-label, .drive-link, .detail, .status, .quick-actions button {
     display: flex;
     align-items: center;
+  }
+
+  .topbar {
     justify-content: space-between;
-    padding: 8px 12px;
-    margin-bottom: 12px;
-    gap: 12px;
-    background: var(--bg-surface);
-    flex-wrap: wrap;
-    flex-shrink: 0;
+    gap: 14px;
+    padding-bottom: 17px;
+    border-bottom: 1px solid var(--border-color);
   }
 
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  .crumb {
+    gap: 10px;
+    color: var(--text-dim);
+    font-size: 12px;
   }
 
-  .logo-badge {
-    width: 30px;
-    height: 30px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-color);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  :global(.accent-icon) {
-    color: var(--accent-cyan);
-  }
-
-  .brand-text {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .title-row {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-  }
-
-  .brand-text h1 {
-    font-family: var(--font-mono);
-    font-size: 0.98rem;
-    font-weight: 700;
-    color: var(--text-main);
-    letter-spacing: -0.02em;
-  }
-
-  .version-tag {
-    font-family: var(--font-mono);
-    font-size: 0.65rem;
-    padding: 1px 4px;
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-color);
-    border-radius: 3px;
+  .crumb b {
     color: var(--text-muted);
+    font-weight: 550;
   }
 
-  .allinone-tag {
-    font-family: var(--font-mono);
-    font-size: 0.64rem;
-    padding: 1px 5px;
-    background: rgba(35, 197, 94, 0.12);
-    border: 1px solid rgba(35, 197, 94, 0.35);
-    border-radius: 3px;
-    color: #4ade80;
+  .crumb i, .detail i {
+    font-style: normal;
+    color: var(--border-hover);
+  }
+
+  .search {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    gap: 8px;
+    color: var(--text-dim);
+    padding: 0 10px;
+    width: clamp(140px, 23vw, 255px);
+    height: 34px;
+  }
+
+  .search:focus-within {
+    border-color: var(--lavender);
+  }
+
+  .search input {
+    font: inherit;
+    font-size: 12px;
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    outline: none;
+    color: var(--text-main);
+    background: transparent;
+  }
+
+  .search input::-webkit-search-cancel-button {
+    display: none;
+  }
+
+  .heading {
+    justify-content: space-between;
+    gap: 12px;
+    padding: 29px 0 21px;
+  }
+
+  .date {
+    gap: 7px;
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-bottom: 7px;
+  }
+
+  h1 {
+    font-size: clamp(24px, 2.65vw, 37px);
+    line-height: 1.3;
+    font-weight: 660;
+    letter-spacing: -.045em;
+  }
+
+  .run {
+    min-height: 38px;
+  }
+
+  .summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) repeat(2, minmax(0, 1fr));
+    gap: 13px;
+  }
+
+  .destination, .metric {
+    position: relative;
+    min-width: 0;
+    overflow: hidden;
+    min-height: 146px;
+    border: 1px solid var(--border-color);
+    border-radius: 15px;
+    padding: 20px;
+    background: var(--bg-surface);
+  }
+
+  .destination {
+    background: linear-gradient(108deg, #373044, #2c2839 65%, #383044);
+    border-color: #53445f;
+    isolation: isolate;
+    display: flex;
+    align-items: center;
+  }
+
+  .destination::after {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    background: repeating-radial-gradient(ellipse at 105% 128%, transparent 0 15px, #ceafff14 16px, transparent 17px 26px);
+    mask-image: linear-gradient(100deg, transparent 2%, black 87%);
+  }
+
+  .destination-content {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    max-width: calc(100% - 78px);
+  }
+
+  .tile-label {
+    gap: 9px;
+    color: var(--text-muted);
+    font-size: 12px;
     font-weight: 600;
   }
 
-  .subtitle {
-    font-size: 0.68rem;
-    color: var(--text-dim);
+  .destination .tile-label {
+    color: #ddd0ed;
   }
 
-  .drive-container {
-    display: flex;
-    align-items: center;
-  }
-
-  .drive-pill {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-color);
-    font-family: var(--font-mono);
-    font-size: 0.72rem;
-    color: var(--text-muted);
-    cursor: pointer;
-    transition: all 0.12s ease;
-    max-width: 260px;
-  }
-
-  .drive-pill:hover {
-    border-color: var(--border-hover);
-    color: var(--text-main);
-  }
-
-  .drive-pill.connected {
-    border-color: rgba(35, 197, 94, 0.3);
-  }
-
-  .drive-pill.disconnected {
-    border-color: rgba(239, 68, 68, 0.4);
-    background: rgba(239, 68, 68, 0.06);
-  }
-
-  .drive-pill.not-configured {
-    border-color: rgba(245, 158, 11, 0.4);
-    background: rgba(245, 158, 11, 0.06);
-  }
-
-  :global(.drive-icon) {
-    color: var(--accent-cyan);
-    flex-shrink: 0;
-  }
-
-  :global(.drive-icon-warn) {
-    color: var(--accent-amber);
-    flex-shrink: 0;
-  }
-
-  .drive-path {
-    white-space: nowrap;
+  .drive-name {
+    font-size: clamp(16px, 1.7vw, 24px);
+    letter-spacing: -.025em;
     overflow: hidden;
+    white-space: nowrap;
     text-overflow: ellipsis;
-    color: var(--text-main);
   }
 
-  .status-indicator {
-    padding: 1px 4px;
-    border-radius: 2px;
-    font-size: 0.64rem;
-    flex-shrink: 0;
-    background: rgba(239, 68, 68, 0.15);
-    color: #f87171;
+  .drive-link {
+    gap: 4px;
+    justify-self: start;
+    color: #dcc7fb;
+    background: none;
+    border: 0;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
   }
 
-  .status-indicator.online {
-    background: rgba(35, 197, 94, 0.15);
-    color: #4ade80;
+  .drive-link:hover {
+    text-decoration: underline;
   }
 
-  .search-container {
-    position: relative;
-    flex: 1;
-    max-width: 260px;
-    min-width: 180px;
-  }
-
-  :global(.search-icon) {
+  .status {
     position: absolute;
-    left: 8px;
-    top: 50%;
-    transform: translateY(-50%);
-    color: var(--text-dim);
-  }
-
-  .search-container input {
-    width: 100%;
-    padding: 5px 8px 5px 26px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-color);
-    border-radius: var(--radius-sm);
-    color: var(--text-main);
-    font-family: var(--font-mono);
-    font-size: 0.78rem;
-    outline: none;
-  }
-
-  .search-container input:focus {
-    border-color: var(--accent-blue);
-  }
-
-  .stats-summary {
-    display: flex;
+    top: 12px;
+    right: 13px;
+    background: #24212bbc;
+    color: #ddd6e9;
+    border: 1px solid #ffffff18;
+    border-radius: 99px;
+    padding: 2px 7px;
+    font-size: 10px;
     gap: 5px;
   }
 
-  .stat-pill {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 7px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-color);
-    font-family: var(--font-mono);
-    font-size: 0.72rem;
+  .status i {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #b0a6bd;
   }
 
-  .stat-label {
+  .status.online i {
+    background: var(--accent-green);
+  }
+
+  .drive-art {
+    position: absolute;
+    right: 10%;
+    bottom: 19%;
+    width: 65px;
+    height: 57px;
+    transform: rotate(-7deg);
+    z-index: -1;
+  }
+
+  .disc {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 68px;
+    height: 40px;
+    border: 1px solid #a28db9;
+    border-radius: 8px;
+    transform: skewY(-14deg);
+    background: linear-gradient(165deg, #9680af 0%, #817092 47%, #716280 49%, #554860 50%);
+    box-shadow: inset 0 -5px 0 #52435e, 0 5px 8px #20182655;
+  }
+
+  .disc::after {
+    content: '';
+    position: absolute;
+    bottom: 6px;
+    right: 7px;
+    width: 7px;
+    height: 2px;
+    border-radius: 2px;
+    background: #d6c4f2;
+  }
+
+  .disc.low {
+    filter: brightness(.75);
+  }
+
+  .disc.high {
+    bottom: 14px;
+  }
+
+  .metric {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: space-between;
+    gap: 8px;
+    font: inherit;
+    color: inherit;
+    text-align: left;
+  }
+
+  .metric-icon, .quick-icon {
+    display: inline-grid;
+    place-items: center;
+    height: 30px;
+    width: 30px;
+    border-radius: 9px;
+    flex-shrink: 0;
+  }
+
+  .lilac {
+    color: #c4a7ed;
+    background: #38303f;
+  }
+
+  .amber, .gold {
+    color: #e9ba81;
+    background: #393027;
+  }
+
+  .mint {
+    color: #8ecdb9;
+    background: #263831;
+  }
+
+  .blue {
+    color: #9dbce5;
+    background: #293343;
+  }
+
+  .metric strong {
+    font-size: 32px;
+    letter-spacing: -.05em;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .metric small {
     color: var(--text-dim);
+    font-size: 12px;
+    font-weight: 500;
+    margin-left: 6px;
   }
 
-  .stat-val {
-    font-weight: 700;
-    color: var(--text-main);
-  }
-
-  .needed .stat-val { color: var(--accent-purple); }
-  .git .stat-val { color: #38bdf8; }
-  .files .stat-val { color: #a78bfa; }
-
-  .actions {
-    display: flex;
-    align-items: center;
+  .detail {
     gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
-  .btn-add {
-    color: #38bdf8;
-    border-color: rgba(56, 189, 248, 0.3);
+  .filter-metric, .quick-actions button {
+    cursor: pointer;
   }
 
-  .btn-add:hover:not(:disabled) {
-    border-color: #38bdf8;
-    background: rgba(56, 189, 248, 0.1);
+  .filter-metric:hover, .quick-actions button:hover {
+    border-color: var(--border-hover);
+    background: var(--bg-surface-elevated);
   }
 
-  :global(.spin) {
-    animation: spin 1s linear infinite;
+  .quick-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 15px;
   }
 
-  @keyframes spin {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
+  .quick-actions button {
+    min-width: 0;
+    gap: 10px;
+    padding: 10px 13px;
+    border: 1px solid var(--border-color);
+    border-radius: 11px;
+    background: var(--bg-surface);
+    color: var(--text-main);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 550;
+    text-align: left;
+  }
+
+  .quick-actions :global(.arrow) {
+    margin-left: auto;
+    color: var(--text-dim);
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 1080px) {
+    .destination, .metric {
+      padding: 16px;
+    }
+
+    .drive-art {
+      right: 6%;
+      transform: scale(.78) rotate(-7deg);
+      transform-origin: right bottom;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .summary {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .destination {
+      grid-column: 1/-1;
+      min-height: 112px;
+    }
+
+    .metric {
+      min-height: 111px;
+    }
+
+    .quick-actions button {
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .quick-actions :global(.arrow) {
+      display: none;
+    }
+
+    .crumb span, .crumb i {
+      display: none;
+    }
+  }
+
+  @media (max-width: 520px) {
+    .heading {
+      align-items: start;
+      flex-direction: column;
+    }
+
+    .quick-actions {
+      gap: 5px;
+    }
+
+    .quick-actions button {
+      justify-content: center;
+      font-size: 11px;
+      padding: 7px;
+    }
+
+    .search {
+      width: 135px;
+    }
   }
 </style>
 

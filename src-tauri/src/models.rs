@@ -176,6 +176,10 @@ pub struct LocalRepo {
     pub has_untracked: bool,
     pub is_dirty: bool,
     pub last_modified: Option<String>,
+    #[serde(default)]
+    pub worktree_version: Option<String>,
+    #[serde(default)]
+    pub refs_version: Option<String>,
 }
 
 /// 同期/バックアップ状態の列挙型
@@ -229,6 +233,12 @@ pub struct BackupStateEntry {
     pub source: String,
     pub bundle: Option<String>,
     pub repo_dir: Option<String>,
+    #[serde(default)]
+    pub worktree_version: Option<String>,
+    #[serde(default)]
+    pub refs_version: Option<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
 }
 
 /// `backup_state.json` 全体のデータ構造
@@ -239,6 +249,8 @@ pub type BackupStateMap = HashMap<String, BackupStateEntry>;
 #[serde(rename_all = "camelCase")]
 pub struct BackupResult {
     pub repo_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_repo: Option<LocalRepo>,
     pub success: bool,
     pub skipped: bool,
     pub message: String,
@@ -253,6 +265,22 @@ pub struct BackupResult {
     pub files_skipped: usize,
     #[serde(default)]
     pub bytes_transferred: u64,
+}
+
+impl BackupProgressPayload {
+    pub fn record(&mut self, result: &BackupResult) {
+        if result.skipped {
+            self.skipped_count += 1;
+        } else if result.success {
+            self.success_count += 1;
+        } else {
+            self.failed_count += 1;
+        }
+        self.files_checked += result.files_checked;
+        self.files_skipped += result.files_skipped;
+        self.files_copied += result.source_files_copied;
+        self.bytes_transferred += result.bytes_transferred;
+    }
 }
 
 /// バックアップ進行状況通知用データ構造

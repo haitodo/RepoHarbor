@@ -1,56 +1,24 @@
-use crate::models::{AppConfig, LocalRepo};
+use crate::models::{AppConfig, CustomBackupTarget, LocalRepo};
 use std::fs;
+use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
 
-fn write_atomic(path: &std::path::Path, content: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     let parent = path
         .parent()
-        .ok_or_else(|| "config file has no parent directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = parent.join(format!(".{name}.{nonce}.tmp"));
-
-    let write_res = (|| {
-        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
-        std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-        drop(file); // Windowsではリネーム前に必ずファイルハンドルをクローズする必要がある
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let write = || -> std::io::Result<()> {
+        fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(content.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(path)?;
         Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&temp);
-        return Err(e);
-    }
-
-    let old = parent.join(format!(".{name}.{nonce}.old"));
-    let had_old = path.exists();
-
-    if had_old {
-        if let Err(e) = fs::rename(path, &old) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("既存ファイルの一時退避に失敗: {}", e));
-        }
-    }
-
-    if let Err(e) = fs::rename(&temp, path) {
-        if had_old {
-            let _ = fs::rename(&old, path);
-        }
-        let _ = fs::remove_file(&temp);
-        return Err(format!("一時ファイルのリネームに失敗: {}", e));
-    }
-
-    if had_old {
-        let _ = fs::remove_file(old);
-    }
-
-    Ok(())
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// 設定ファイルの保存場所を取得
@@ -65,19 +33,68 @@ pub fn get_config_path(app_handle: &tauri::AppHandle) -> PathBuf {
 }
 
 /// 設定ファイルを読み込み (存在しない場合はデフォルト値を保存して返す)
-pub fn load_config(app_handle: &tauri::AppHandle) -> AppConfig {
+pub fn load_config(app_handle: &tauri::AppHandle) -> Result<AppConfig, String> {
     let path = get_config_path(app_handle);
-    if path.exists() {
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(config) = serde_json::from_str::<AppConfig>(&content) {
-                return config;
-            }
+    match fs::read(&path) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+static CONFIG_WRITE: Mutex<()> = Mutex::new(());
+
+fn same_target(a: &CustomBackupTarget, b: &CustomBackupTarget) -> bool {
+    a.path == b.path
+        && a.is_directory == b.is_directory
+        && a.name == b.name
+        && a.category == b.category
+        && a.source_paths == b.source_paths
+        && a.source_names == b.source_names
+        && a.custom_destination == b.custom_destination
+        && a.destination_folder == b.destination_folder
+        && a.custom_excludes == b.custom_excludes
+}
+
+fn copy_backup_status(from: &CustomBackupTarget, to: &mut CustomBackupTarget) {
+    to.last_backup.clone_from(&from.last_backup);
+    to.last_status.clone_from(&from.last_status);
+    to.last_copied_files = from.last_copied_files;
+    to.last_total_files = from.last_total_files;
+    to.last_bytes_copied = from.last_bytes_copied;
+    to.needs_backup = from.needs_backup;
+    to.backup_path.clone_from(&from.backup_path);
+}
+
+pub fn save_settings(app: &tauri::AppHandle, mut next: AppConfig) -> Result<(), String> {
+    let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
+    let current = load_config(app)?;
+    let existing: std::collections::HashMap<_, _> =
+        current.custom_targets.iter().map(|t| (&t.id, t)).collect();
+    for target in &mut next.custom_targets {
+        if let Some(old) = existing
+            .get(&target.id)
+            .filter(|old| same_target(old, target))
+        {
+            copy_backup_status(old, target);
         }
     }
+    save_config(app, &next)
+}
 
-    let default_config = AppConfig::default();
-    let _ = save_config(app_handle, &default_config);
-    default_config
+pub fn save_target_results(
+    app: &tauri::AppHandle,
+    targets: &[CustomBackupTarget],
+) -> Result<(), String> {
+    let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut config = load_config(app)?;
+    let updates: std::collections::HashMap<_, _> = targets.iter().map(|t| (&t.id, t)).collect();
+    for target in &mut config.custom_targets {
+        if let Some(update) = updates.get(&target.id).filter(|t| same_target(t, target)) {
+            copy_backup_status(update, target);
+        }
+    }
+    save_config(app, &config)
 }
 
 /// 設定ファイルを物理保存
@@ -130,8 +147,13 @@ pub fn save_local_cache(app_handle: &tauri::AppHandle, repos: &[LocalRepo]) -> R
     let content = serde_json::to_string_pretty(repos)
         .map_err(|e| format!("キャッシュのシリアライズエラー: {}", e))?;
 
-    write_atomic(&path, &content)
-        .map_err(|e| format!("キャッシュファイルの書き込みエラー ({}): {}", path.display(), e))?;
+    write_atomic(&path, &content).map_err(|e| {
+        format!(
+            "キャッシュファイルの書き込みエラー ({}): {}",
+            path.display(),
+            e
+        )
+    })?;
 
     Ok(())
 }
@@ -139,6 +161,16 @@ pub fn save_local_cache(app_handle: &tauri::AppHandle, repos: &[LocalRepo]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_to_replace_a_directory_and_cleans_up_temp_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("config.json");
+        fs::create_dir(&existing).unwrap();
+        assert!(write_atomic(&existing, "{}").is_err());
+        assert!(existing.is_dir());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn test_write_atomic_create_and_overwrite() {

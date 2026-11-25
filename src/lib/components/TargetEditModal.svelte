@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { modalFocus } from '#lib/modalFocus.ts';
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { onMount, onDestroy } from 'svelte';
@@ -56,6 +57,7 @@
   let lastTargetId: string | null | undefined = undefined;
   let isDragOver: boolean = false;
 
+  let disposed = false;
   let unlistenDragDrop: (() => void) | null = null;
 
   onMount(async () => {
@@ -75,12 +77,14 @@
           }
         }
       });
+      if (disposed) unlistenDragDrop();
     } catch (e) {
       console.warn('Tauri onDragDropEvent listener could not be registered:', e);
     }
   });
 
   onDestroy(() => {
+    disposed = true;
     if (unlistenDragDrop) {
       unlistenDragDrop();
       unlistenDragDrop = null;
@@ -441,25 +445,26 @@
 
   // 重複ファイル名に自動連番を付与して衝突を解消
   function autoResolveDuplicates() {
-    const counts = new Map<string, number>();
+    const taken = new Set(fileSources.map(s => s.name.trim().toLowerCase()));
+    const next = new Map<string, number>();
     fileSources = fileSources.map(source => {
-      const base = source.name.trim();
-      const lower = base.toLowerCase();
-      const current = counts.get(lower) || 0;
-      counts.set(lower, current + 1);
-      if (current > 0) {
-        const lastDot = base.lastIndexOf('.');
-        const stem = lastDot > 0 ? base.slice(0, lastDot) : base;
-        const ext = lastDot > 0 ? base.slice(lastDot) : '';
-        const resolvedName = `${stem}_${current + 1}${ext}`;
-        return {
-          ...source,
-          name: resolvedName,
-          tempEditName: resolvedName,
-          isEditing: false
-        };
+      const name = source.name.trim();
+      const key = name.toLowerCase();
+      if (!next.has(key)) {
+        next.set(key, 2);
+        return source;
       }
-      return source;
+      const dot = name.lastIndexOf('.');
+      const stem = dot > 0 ? name.slice(0, dot) : name;
+      const ext = dot > 0 ? name.slice(dot) : '';
+      let number = next.get(key)!;
+      let candidate: string;
+      do {
+        candidate = `${stem}_${number++}${ext}`;
+      } while (taken.has(candidate.toLowerCase()));
+      next.set(key, number);
+      taken.add(candidate.toLowerCase());
+      return { ...source, name: candidate, tempEditName: candidate, isEditing: false };
     });
   }
 
@@ -571,7 +576,7 @@
 </script>
 
 {#if isOpen}
-  <div class="modal-overlay" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
+  <div class="modal-overlay" use:modalFocus aria-label="バックアップ対象の編集・登録" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
     <div class="modal-card geek-panel">
       <!-- ヘッダー -->
       <div class="modal-header">
@@ -989,7 +994,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
+    padding: 16px 20px;
     border-bottom: 1px solid var(--border-color);
     background: var(--bg-surface-elevated);
   }
@@ -1001,9 +1006,9 @@
   }
 
   .header-title h2 {
-    font-family: var(--font-mono);
-    font-size: 0.9rem;
-    font-weight: 600;
+    font-family: var(--font-sans);
+    font-size: 1.1rem;
+    font-weight: 650;
     color: var(--text-main);
   }
 
@@ -1012,7 +1017,7 @@
   }
 
   .modal-body {
-    padding: 14px;
+    padding: 20px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;

@@ -71,6 +71,7 @@
         on:change={() => onToggleSelect && onToggleSelect(repo)}
         title="選択"
       />
+      <span class="item-icon git-icon"><GitBranch size={17}/></span>
       <h3 class="name" title={repo.name}>{repo.name}</h3>
       {#if repo.owner}
         <span class="owner">/{repo.owner}</span>
@@ -179,7 +180,7 @@
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    padding: 10px 12px;
+    padding: 16px 17px;
     position: relative;
     background: var(--bg-surface);
   }
@@ -191,25 +192,27 @@
 
   .repo-checkbox {
     cursor: pointer;
-    accent-color: #2563eb;
-    margin-right: 3px;
+    accent-color: var(--lavender);
+    order: 1;
+    margin-left: auto;
     flex-shrink: 0;
   }
 
   .repo-card.compact {
-    padding: 8px 10px;
+    padding: 11px 12px;
   }
 
   .repo-card.needs-backup {
-    border-left: 3px solid var(--accent-purple);
+    border-color: #514654;
   }
 
   .card-header {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 6px;
-    margin-bottom: 8px;
+    gap: 8px;
+    flex-direction: column;
+    margin-bottom: 14px;
   }
 
   .compact .card-header {
@@ -218,14 +221,15 @@
 
   .repo-title {
     display: flex;
-    align-items: baseline;
-    gap: 4px;
+    width: 100%;
+    align-items: center;
+    gap: 7px;
     overflow: hidden;
   }
 
   .name {
-    font-family: var(--font-mono);
-    font-size: 0.88rem;
+    font-family: var(--font-sans);
+    font-size: 1rem;
     font-weight: 600;
     color: var(--text-main);
     white-space: nowrap;
@@ -292,7 +296,7 @@
   .path-text {
     font-size: 0.74rem;
     font-family: var(--font-mono);
-    color: #38bdf8;
+    color: var(--accent-blue);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -317,7 +321,7 @@
   }
 
   .sha {
-    color: var(--accent-amber);
+    color: var(--text-muted);
   }
 
   .card-actions {
@@ -326,7 +330,8 @@
     justify-content: flex-end;
     gap: 5px;
     border-top: 1px solid var(--border-color);
-    padding-top: 6px;
+    padding-top: 10px;
+    flex-wrap: wrap;
   }
 
   .repo-card.processing {
@@ -344,8 +349,8 @@
   }
 
   .btn-sm {
-    padding: 3px 6px;
-    font-size: 0.72rem;
+    padding: 5px 8px;
+    font-size: 0.75rem;
   }
 </style>
 

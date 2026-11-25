@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { modalFocus } from '#lib/modalFocus.ts';
   import { X, RefreshCw, Terminal, Copy, Check, Filter } from '@lucide/svelte';
 
   export let logs: string[] = [];
@@ -35,12 +36,12 @@
 </script>
 
 {#if isOpen}
-  <div class="modal-overlay" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
+  <div class="modal-overlay" use:modalFocus aria-label="実行ログ" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
     <div class="modal-card geek-panel">
       <div class="modal-header">
         <div class="header-title">
           <Terminal size={16} class="accent-icon" />
-          <h2>~$ repo-harbor --ログ</h2>
+          <h2>実行ログ</h2>
         </div>
         
         <div class="header-actions">
@@ -108,7 +109,7 @@
       <div class="modal-body">
         {#if filteredLogs.length === 0}
           <div class="empty-log">
-            <p>[条件に一致するログ記録がありません]</p>
+            <p>表示するログがありません</p>
             <span>フィルター条件を変更するか、バックアップを実行してください。</span>
           </div>
         {:else}
@@ -145,7 +146,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
+    padding: 16px 20px;
     border-bottom: 1px solid var(--border-color);
     background: var(--bg-surface-elevated);
   }
@@ -157,9 +158,9 @@
   }
 
   .header-title h2 {
-    font-family: var(--font-mono);
-    font-size: 0.9rem;
-    font-weight: 600;
+    font-family: var(--font-sans);
+    font-size: 1.1rem;
+    font-weight: 650;
     color: var(--text-main);
   }
 
@@ -176,7 +177,7 @@
     padding: 10px;
     overflow-y: auto;
     flex: 1;
-    background: #07090d;
+    background: var(--bg-input);
   }
 
   .empty-log {

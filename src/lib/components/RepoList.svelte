@@ -3,9 +3,10 @@
   import RepoTableRow from './RepoTableRow.svelte';
   import CustomTargetCard from './CustomTargetCard.svelte';
   import CustomTargetTableRow from './CustomTargetTableRow.svelte';
-  import type { MatchedRepo, CustomBackupTarget, SortOption } from '#lib/types.ts';
+  import type { MatchedRepo, CustomBackupTarget, SortOption, LibraryView } from '#lib/types.ts';
   import { 
-    Layers, 
+    Archive,
+    Search,
     LayoutGrid, 
     Grid, 
     List, 
@@ -13,9 +14,6 @@
     X, 
     ArrowUpDown, 
     CheckCircle2,
-    FolderPlus,
-    FilePlus,
-    FolderSearch,
     Tag
   } from '@lucide/svelte';
 
@@ -31,9 +29,6 @@
   export let onEditCustomTarget: ((target: CustomBackupTarget) => void) | undefined = undefined;
   export let onDeleteCustomTarget: ((target: CustomBackupTarget) => void) | undefined = undefined;
   export let onBackupSelectedUnified: ((selectedRepos: MatchedRepo[], selectedTargets: CustomBackupTarget[]) => void) | undefined = undefined;
-  export let onAddFolder: (() => void) | undefined = undefined;
-  export let onAddFile: (() => void) | undefined = undefined;
-  export let onScanLocal: (() => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
   export let activeRepoName: string | null = null;
@@ -43,8 +38,8 @@
   export let viewMode: ViewMode = 'grid';
   export let onViewModeChange: ((mode: ViewMode) => void) | undefined = undefined;
 
-  let activeTab: string = 'all';
-  let activeCategory: string = 'all';
+  export let activeTab: LibraryView = 'all';
+  export let activeCategory: string = 'all';
   let sortBy: SortOption = 'needs-backup';
 
   let selectedRepoIds: Set<string> = new Set();
@@ -265,49 +260,19 @@
     }
   }
 
-  $: totalGitNeeds = repos.filter(r => r.needsBackup).length;
-  $: totalTargetNeeds = customTargets.filter(t => t.enabled && t.needsBackup).length;
-  $: totalAllNeeds = totalGitNeeds + totalTargetNeeds;
+  $: hasFilters = Boolean(searchQuery.trim()) || activeCategory !== 'all';
+  $: needsGlobalSelection = repos.some(r => selectedRepoIds.has(r.id)) ||
+    customTargets.some(t => selectedTargetIds.has(t.id) && !t.customDestination?.trim());
 </script>
 
 <div class="repo-list-container">
   <!-- 大分類タブバー -->
   <div class="tabs-bar">
-    <div class="tabs-list">
-      <button 
-        class="tab-item" 
-        class:active={activeTab === 'all'}
-        on:click={() => activeTab = 'all'}
-      >
-        すべて ({repos.length + customTargets.length})
-      </button>
-
-      <button 
-        class="tab-item" 
-        class:active={activeTab === 'git'}
-        on:click={() => activeTab = 'git'}
-      >
-        Gitリポジトリ ({repos.length})
-      </button>
-
-      <button 
-        class="tab-item" 
-        class:active={activeTab === 'custom'}
-        on:click={() => activeTab = 'custom'}
-      >
-        ファイル・フォルダ ({customTargets.length})
-      </button>
-
-      <button 
-        class="tab-item needed-tab" 
-        class:active={activeTab === 'needed'}
-        on:click={() => activeTab = 'needed'}
-      >
-        要差分保存 ({totalAllNeeds})
-      </button>
-    </div>
-
+    <div class="list-title"><h2>{activeTab === 'all' ? 'バックアップ対象' : '対象一覧'}</h2><span>{totalFilteredCount}</span></div>
     <div class="toolbar-right">
+      <label class="sort-box"><Tag size={13}/><select bind:value={activeCategory} class="sort-select" aria-label="カテゴリで絞り込み">
+        {#each allCategories as cat}<option value={cat}>{getCategoryLabel(cat)}</option>{/each}
+      </select></label>
       <div class="sort-box">
         <ArrowUpDown size={12} class="sort-icon" />
         <select bind:value={sortBy} class="sort-select" title="並び替え">
@@ -317,10 +282,6 @@
           <option value="backup-desc">最終バックアップ (新しい順)</option>
           <option value="backup-asc">最終バックアップ (古い順)</option>
         </select>
-      </div>
-
-      <div class="result-count">
-        <span>表示: {totalFilteredCount}件</span>
       </div>
 
       <div class="view-mode-toggle">
@@ -352,25 +313,6 @@
     </div>
   </div>
 
-  <!-- カテゴリ絞り込みチップバー -->
-  <div class="categories-filter-bar">
-    <div class="filter-label">
-      <Tag size={12} />
-      <span>カテゴリ:</span>
-    </div>
-    <div class="filter-chips">
-      {#each allCategories as cat}
-        <button 
-          class="cat-chip" 
-          class:active={activeCategory === cat}
-          on:click={() => activeCategory = cat}
-        >
-          {getCategoryLabel(cat)}
-        </button>
-      {/each}
-    </div>
-  </div>
-
   <!-- 複数選択時の一括アクションバー -->
   {#if totalSelectedCount > 0}
     <div class="selection-bar geek-panel">
@@ -388,8 +330,8 @@
         <button 
           class="btn btn-primary btn-sm" 
           on:click={handleBackupSelectedUnified}
-          disabled={isBackingUp || !isDriveConnected}
-          title={!isDriveConnected ? "保存先ドライブが未接続です" : "選択した全対象を一括差分バックアップ"}
+          disabled={isBackingUp || (needsGlobalSelection && !isDriveConnected)}
+          title={needsGlobalSelection && !isDriveConnected ? "保存先ドライブが未接続です" : "選択した全対象を一括差分バックアップ"}
         >
           <Play size={12} />
           <span>選択分を一括差分保存 ({totalSelectedCount})</span>
@@ -413,43 +355,17 @@
   <!-- アイテム一覧表示 -->
   {#if totalFilteredCount === 0}
     <div class="empty-state geek-panel">
-      {#if activeTab === 'needed'}
-        <CheckCircle2 size={34} class="empty-icon" style="color: var(--accent-green);" />
-        <p class="empty-title">全アイテムが最新状態（同期済み）です！</p>
-        <p class="empty-sub">現在差分保存が必要な対象はありません。同期が完了したアイテムは「すべて」や「ファイル・フォルダ」タブから確認・管理できます。</p>
-        <div class="empty-actions">
-          <button class="btn btn-primary" on:click={() => activeTab = 'all'}>
-            <span>「すべて」一覧を表示</span>
-          </button>
-          <button class="btn btn-secondary" on:click={() => activeTab = 'custom'}>
-            <span>ファイル・フォルダ一覧を表示</span>
-          </button>
-        </div>
+      <div class="empty-art" aria-hidden="true"><span></span><i></i><b>
+        {#if hasFilters}<Search size={25}/>{:else if activeTab === 'needed'}<CheckCircle2 size={26}/>{:else}<Archive size={26}/>{/if}
+      </b></div>
+      {#if hasFilters}
+        <p class="empty-title">条件に一致する対象がありません</p>
+        <button class="btn btn-secondary" on:click={() => { searchQuery = ''; activeCategory = 'all'; }}>絞り込みを解除</button>
+      {:else if activeTab === 'needed'}
+        <p class="empty-title">バックアップが必要な対象はありません</p>
       {:else}
-        <Layers size={34} class="empty-icon" />
-        <p class="empty-title">表示対象がありません</p>
-        <p class="empty-sub">検索クエリやカテゴリフィルタを変更するか、新しいファイル・フォルダを追加してください。</p>
-        
-        <div class="empty-actions">
-          {#if onAddFolder}
-            <button class="btn btn-secondary" on:click={onAddFolder}>
-              <FolderPlus size={13} />
-              <span>+ フォルダを追加</span>
-            </button>
-          {/if}
-          {#if onAddFile}
-            <button class="btn btn-secondary" on:click={onAddFile}>
-              <FilePlus size={13} />
-              <span>+ ファイルを追加</span>
-            </button>
-          {/if}
-          {#if onScanLocal}
-            <button class="btn btn-secondary" on:click={onScanLocal}>
-              <FolderSearch size={13} />
-              <span>Gitローカルスキャン</span>
-            </button>
-          {/if}
-        </div>
+        <p class="empty-title">{activeTab === 'git' ? 'リポジトリがありません' : activeTab === 'custom' ? 'ファイル・フォルダがありません' : '最初のバックアップ対象を追加しましょう'}</p>
+        <p class="empty-sub">{activeTab === 'git' ? 'ローカルをスキャンするか、GitHub から取得してください。' : 'フォルダやファイルを追加すると、ここでバックアップを管理できます。'}</p>
       {/if}
     </div>
   {:else if viewMode === 'table'}
@@ -565,309 +481,189 @@
 
 <style>
   .repo-list-container {
+    margin-top: 29px;
+    min-width: 0;
+  }
+
+  .tabs-bar, .toolbar-right, .list-title, .selection-info, .selection-actions, .sort-box, .view-mode-toggle {
     display: flex;
-    flex-direction: column;
-    gap: 10px;
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
+    align-items: center;
   }
 
   .tabs-bar {
-    display: flex;
-    align-items: center;
     justify-content: space-between;
-    border-bottom: 1px solid var(--border-color);
-    padding-bottom: 6px;
-    gap: 10px;
+    gap: 12px;
     flex-wrap: wrap;
-    flex-shrink: 0;
+    margin-bottom: 15px;
   }
 
-  .tabs-list {
-    display: flex;
-    gap: 3px;
-    overflow-x: auto;
-  }
-
-  .tab-item {
-    background: transparent;
-    border: 1px solid transparent;
-    color: var(--text-dim);
-    padding: 4px 10px;
-    border-radius: var(--radius-sm);
-    font-size: 0.76rem;
-    font-family: var(--font-mono);
-    cursor: pointer;
-    transition: all 0.12s ease;
-    white-space: nowrap;
-  }
-
-  .tab-item:hover {
-    color: var(--text-main);
-    background: var(--bg-surface-elevated);
-    border-color: var(--border-color);
-  }
-
-  .tab-item.active {
-    color: #ffffff;
-    background: #1e293b;
-    border-color: #3b82f6;
-    font-weight: 600;
-  }
-
-  .tab-item.needed-tab.active {
-    border-color: var(--accent-amber);
-    background: rgba(245, 158, 11, 0.12);
-    color: #fbbf24;
-  }
-
-  .categories-filter-bar {
-    display: flex;
-    align-items: center;
+  .list-title {
     gap: 8px;
-    overflow-x: auto;
-    padding-bottom: 2px;
-    flex-shrink: 0;
   }
 
-  .filter-label {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--text-dim);
-    font-size: 0.72rem;
-    font-family: var(--font-mono);
-    white-space: nowrap;
+  .list-title h2 {
+    font-size: 18px;
+    letter-spacing: -.035em;
+    font-weight: 640;
   }
 
-  .filter-chips {
-    display: flex;
-    gap: 4px;
-  }
-
-  .cat-chip {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-color);
-    color: var(--text-dim);
-    padding: 2px 8px;
-    border-radius: var(--radius-sm);
-    font-size: 0.7rem;
-    font-family: var(--font-mono);
-    cursor: pointer;
-    transition: all 0.12s ease;
-    white-space: nowrap;
-  }
-
-  .cat-chip:hover {
-    color: var(--text-main);
-    border-color: var(--border-hover);
-  }
-
-  .cat-chip.active {
+  .list-title span {
+    border-radius: 7px;
     background: var(--bg-surface-elevated);
-    border-color: var(--accent-blue);
-    color: #60a5fa;
-    font-weight: 600;
+    padding: 1px 7px;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
   }
 
   .toolbar-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    gap: 7px;
     flex-wrap: wrap;
   }
 
-  .sort-box {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    background: var(--bg-surface-elevated);
+  .sort-box, .view-mode-toggle {
+    height: 32px;
     border: 1px solid var(--border-color);
-    border-radius: var(--radius-sm);
-    padding: 2px 6px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    color: var(--text-muted);
   }
 
-  :global(.sort-icon) {
-    color: var(--text-dim);
+  .sort-box {
+    padding: 0 7px;
+    gap: 5px;
   }
 
   .sort-select {
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12px;
+    border: 0;
     background: transparent;
-    border: none;
-    color: var(--text-main);
-    font-family: var(--font-mono);
-    font-size: 0.73rem;
-    outline: none;
     cursor: pointer;
+    max-width: 130px;
   }
 
   .sort-select option {
     background: var(--bg-surface);
-    color: var(--text-main);
-  }
-
-  .result-count {
-    font-family: var(--font-mono);
-    font-size: 0.74rem;
-    color: var(--text-dim);
   }
 
   .view-mode-toggle {
-    display: flex;
-    align-items: center;
-    background: var(--bg-surface-elevated);
-    border: 1px solid var(--border-color);
-    border-radius: var(--radius-sm);
-    padding: 1px;
+    padding: 2px;
     gap: 1px;
   }
 
   .mode-btn {
-    padding: 3px 6px;
-    border-radius: 2px;
-    color: var(--text-dim);
-  }
-
-  .mode-btn:hover {
-    color: var(--text-main);
+    padding: 5px 7px;
+    border: 0;
   }
 
   .mode-btn.active {
-    background: #2563eb;
-    color: #ffffff;
+    background: #48434e;
+    color: #f0e8f8;
   }
 
-  /* 複数選択アクションバー */
   .selection-bar {
     display: flex;
-    align-items: center;
     justify-content: space-between;
-    padding: 6px 12px;
-    background: rgba(30, 41, 59, 0.95);
-    border: 1px solid #3b82f6;
-    border-radius: var(--radius-sm);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-    animation: fadeIn 0.15s ease-out;
-    gap: 10px;
-    flex-wrap: wrap;
-    flex-shrink: 0;
-  }
-
-  .selection-info {
-    display: flex;
     align-items: center;
-    gap: 6px;
-    font-family: var(--font-mono);
-    font-size: 0.8rem;
-    color: var(--text-main);
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    background: #322d39;
+    border-color: #51445e;
   }
 
-  :global(.selection-icon) {
-    color: #38bdf8;
-  }
-
-  .selection-count strong {
-    color: #38bdf8;
+  .selection-info, .selection-actions {
+    gap: 7px;
+    flex-wrap: wrap;
+    font-size: 12px;
   }
 
   .selection-detail {
     color: var(--text-dim);
-    font-size: 0.72rem;
-    margin-left: 4px;
-  }
-
-  .selection-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .repo-table-container {
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
   }
 
   .repo-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-    gap: 10px;
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding-right: 4px;
+    grid-template-columns: repeat(auto-fill, minmax(min(295px, 100%), 1fr));
+    gap: 12px;
   }
 
   .repo-grid.dense {
-    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(244px, 100%), 1fr));
     gap: 8px;
   }
 
   .empty-state {
+    min-height: 215px;
+    text-align: center;
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 40px 20px;
-    text-align: center;
+    flex-direction: column;
+    gap: 8px;
+    padding: 30px 20px;
     background: var(--bg-surface);
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
   }
 
-  :global(.empty-icon) {
-    color: var(--text-dim);
+  .empty-art {
+    width: 66px;
+    height: 62px;
+    position: relative;
     margin-bottom: 8px;
   }
 
+  .empty-art span, .empty-art i, .empty-art b {
+    position: absolute;
+    inset: 9px 9px 7px;
+    border: 1px solid #504b58;
+    border-radius: 12px;
+    background: #302e34;
+  }
+
+  .empty-art span {
+    transform: translate(-7px, -3px) rotate(-13deg);
+  }
+
+  .empty-art i {
+    transform: translate(6px, -3px) rotate(12deg);
+  }
+
+  .empty-art b {
+    display: grid;
+    place-items: center;
+    background: #3c3644;
+    color: #cab5de;
+  }
+
   .empty-title {
-    font-family: var(--font-mono);
-    font-weight: 600;
-    font-size: 0.9rem;
-    color: var(--text-main);
-    margin-bottom: 4px;
+    font-size: 15px;
+    font-weight: 620;
   }
 
   .empty-sub {
-    font-size: 0.78rem;
-    color: var(--text-muted);
-    max-width: 480px;
-    margin-bottom: 12px;
+    color: var(--text-dim);
+    font-size: 12px;
+    line-height: 1.65;
   }
 
-  .empty-actions {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    justify-content: center;
-  }
-
-  .clickable-header {
+  .clickable-header, .header-checkbox {
     cursor: pointer;
-    user-select: none;
-    transition: color 0.12s ease;
-  }
-
-  .clickable-header:hover {
-    color: var(--text-main);
   }
 
   .sort-arrow {
-    font-size: 0.65rem;
-    margin-left: 3px;
-    color: #38bdf8;
+    color: var(--lavender);
   }
 
-  .header-checkbox {
-    cursor: pointer;
-    accent-color: #2563eb;
-  }
+  @media (max-width: 600px) {
+    .toolbar-right {
+      gap: 4px;
+    }
 
-  @keyframes fadeIn {
-    from { opacity: 0; transform: translateY(-4px); }
-    to { opacity: 1; transform: translateY(0); }
+    .sort-select {
+      max-width: 96px;
+    }
   }
 </style>

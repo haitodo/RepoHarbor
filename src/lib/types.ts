@@ -55,6 +55,8 @@ export interface LocalRepo {
     hasUntracked: boolean;
     isDirty: boolean;
     lastModified?: string;
+    worktreeVersion?: string | null;
+    refsVersion?: string | null;
 }
 
 export interface GitHubRepo {
@@ -110,6 +112,7 @@ export type SortOption =
 
 export interface BackupResult {
     repoName: string;
+    localRepo?: LocalRepo;
     success: boolean;
     skipped: boolean;
     message: string;
@@ -145,4 +148,6 @@ export const PRESET_CATEGORIES = [
     { id: 'Media', label: 'メディア' },
     { id: 'Other', label: 'その他' },
 ];
+
+export type LibraryView = 'all' | 'git' | 'custom' | 'needed';
 

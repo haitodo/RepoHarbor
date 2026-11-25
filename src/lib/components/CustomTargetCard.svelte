@@ -78,6 +78,7 @@
         on:change={() => onToggleSelect && onToggleSelect(target)}
         title="選択"
       />
+      <span class="item-icon" class:folder-icon={target.isDirectory}>
       {#if target.isDirectory}
         <Folder size={15} class="type-icon folder" />
       {:else if target.sourcePaths && target.sourcePaths.length > 1}
@@ -85,6 +86,7 @@
       {:else}
         <File size={15} class="type-icon file" />
       {/if}
+      </span>
       <h3 class="name" title={target.name}>{target.name}</h3>
     </div>
 
@@ -227,7 +229,7 @@
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    padding: 10px 12px;
+    padding: 16px 17px;
     position: relative;
     background: var(--bg-surface);
     transition: all 0.12s ease;
@@ -244,25 +246,27 @@
 
   .target-checkbox {
     cursor: pointer;
-    accent-color: #2563eb;
-    margin-right: 3px;
+    accent-color: var(--lavender);
+    order: 1;
+    margin-left: auto;
     flex-shrink: 0;
   }
 
   .target-card.compact {
-    padding: 8px 10px;
+    padding: 11px 12px;
   }
 
   .target-card.needs-backup {
-    border-left: 3px solid var(--accent-amber);
+    border-color: #514654;
   }
 
   .card-header {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 6px;
-    margin-bottom: 8px;
+    gap: 8px;
+    flex-direction: column;
+    margin-bottom: 14px;
   }
 
   .compact .card-header {
@@ -270,6 +274,7 @@
   }
 
   .target-title {
+    width: 100%;
     display: flex;
     align-items: center;
     gap: 5px;
@@ -277,7 +282,7 @@
   }
 
   :global(.type-icon.folder) {
-    color: #38bdf8;
+    color: var(--accent-amber);
     flex-shrink: 0;
   }
 
@@ -287,8 +292,8 @@
   }
 
   .name {
-    font-family: var(--font-mono);
-    font-size: 0.88rem;
+    font-family: var(--font-sans);
+    font-size: 1rem;
     font-weight: 600;
     color: var(--text-main);
     white-space: nowrap;
@@ -339,7 +344,7 @@
   .cat-cyan {
     background: rgba(6, 182, 212, 0.12);
     border: 1px solid rgba(6, 182, 212, 0.3);
-    color: #38bdf8;
+    color: var(--accent-blue);
   }
 
   .cat-purple {
@@ -369,7 +374,7 @@
   .path-text {
     font-size: 0.74rem;
     font-family: var(--font-mono);
-    color: #38bdf8;
+    color: var(--accent-blue);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -408,7 +413,8 @@
     align-items: center;
     justify-content: space-between;
     border-top: 1px solid var(--border-color);
-    padding-top: 6px;
+    padding-top: 10px;
+    flex-wrap: wrap;
   }
 
   .actions-left {
@@ -460,7 +466,7 @@
   }
 
   .btn-sm {
-    padding: 3px 6px;
-    font-size: 0.72rem;
+    padding: 5px 8px;
+    font-size: 0.75rem;
   }
 </style>

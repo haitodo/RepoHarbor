@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { modalFocus } from '#lib/modalFocus.ts';
   import { invoke } from '@tauri-apps/api/core';
   import { openGithubUrl } from '#lib/utils.ts';
-  import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Terminal, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info, Tag, RotateCcw } from '@lucide/svelte';
+  import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Settings2, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info, Tag, RotateCcw } from '@lucide/svelte';
   import type { AppConfig } from '#lib/types.ts';
 
   export let config: AppConfig;
@@ -13,6 +14,7 @@
   let newPathInput: string = '';
   let newPatternInput: string = '';
   let newCategoryInput: string = '';
+  let section: 'backup' | 'github' | 'rules' = 'backup';
   let showTokenGuide: boolean = false;
 
   let lastOpen: boolean = false;
@@ -138,26 +140,52 @@
 </script>
 
 {#if isOpen}
-  <div class="modal-overlay" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
+  <div class="modal-overlay" use:modalFocus aria-label="設定" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
     <div class="modal-card geek-panel">
       <div class="modal-header">
         <div class="header-title">
-          <Terminal size={16} class="accent-icon" />
-          <h2>~$ repo-harbor --設定</h2>
+          <Settings2 size={19} class="accent-icon" />
+          <h2>設定</h2>
         </div>
         <button class="btn-icon" on:click={onClose} title="閉じる">
           <X size={16} />
         </button>
       </div>
 
+      <nav class="settings-nav" aria-label="設定の分類">
+        <button class:active={section === 'backup'} aria-pressed={section === 'backup'} on:click={() => section = 'backup'}><FolderOpen size={15}/>バックアップ</button>
+        <button class:active={section === 'github'} aria-pressed={section === 'github'} on:click={() => section = 'github'}><Key size={15}/>GitHub</button>
+        <button class:active={section === 'rules'} aria-pressed={section === 'rules'} on:click={() => section = 'rules'}><Filter size={15}/>分類・除外</button>
+      </nav>
       <div class="modal-body">
+        {#if section === 'backup'}
+        <!-- バックアップ保存先 -->
+        <div class="section">
+          <div class="section-title">
+            <FolderOpen size={13} class="sec-icon" />
+            <h3>共通の保存先</h3>
+          </div>
+          <p class="section-desc">ミラー・リポジトリバックアップの保存先フォルダを指定します。</p>
+          <div class="input-add-group">
+            <input
+              type="text"
+              class="input-full"
+              placeholder="E:\Backup\GitRepos"
+              bind:value={localConfig.backupDestination}
+            />
+            <button class="btn btn-secondary" on:click={browseBackupDestination} title="ダイアログで保存先を選択">
+              <FolderOpen size={13} /> 参照...
+            </button>
+          </div>
+        </div>
+
         <!-- 探査パス一覧 -->
         <div class="section">
           <div class="section-title">
             <Folder size={13} class="sec-icon" />
             <h3>ローカルスキャン対象パス</h3>
           </div>
-          <p class="section-desc">Gitリポジトリを再帰的に検索するルートルートフォルダの一覧です。</p>
+          <p class="section-desc">指定したフォルダと、その中にあるフォルダから Git リポジトリを探します。</p>
           
           <div class="path-list">
             {#each localConfig.scanPaths as path, index}
@@ -186,31 +214,12 @@
           </div>
         </div>
 
-        <!-- バックアップ保存先 -->
-        <div class="section">
-          <div class="section-title">
-            <FolderOpen size={13} class="sec-icon" />
-            <h3>バックアップ保存先ルート</h3>
-          </div>
-          <p class="section-desc">ミラー・リポジトリバックアップの保存先フォルダを指定します。</p>
-          <div class="input-add-group">
-            <input 
-              type="text" 
-              class="input-full" 
-              placeholder="E:\Backup\GitRepos" 
-              bind:value={localConfig.backupDestination}
-            />
-            <button class="btn btn-secondary" on:click={browseBackupDestination} title="ダイアログで保存先を選択">
-              <FolderOpen size={13} /> 参照...
-            </button>
-          </div>
-        </div>
-
+        {:else if section === 'github'}
         <!-- GitHub API Token -->
         <div class="section">
           <div class="section-title">
             <Key size={13} class="sec-icon" />
-            <h3>GITHUB アクセストークン</h3>
+            <h3>GitHub アクセストークン</h3>
           </div>
           <p class="section-desc">Privateリポジトリ取得やgh CLI無し環境用のPersonal Access Token (PAT)</p>
           <div class="input-with-icon">
@@ -281,15 +290,16 @@
           <div class="checkbox-group">
             <label class="checkbox-label">
               <input type="checkbox" bind:checked={localConfig.excludeForks} />
-              <span>Forkリポジトリを除外 [exclude_forks]</span>
+              <span>フォークしたリポジトリを除外</span>
             </label>
             <label class="checkbox-label">
               <input type="checkbox" bind:checked={localConfig.excludeArchived} />
-              <span>アーカイブ済みリポジトリを除外 [exclude_archived]</span>
+              <span>アーカイブ済みのリポジトリを除外</span>
             </label>
           </div>
         </div>
 
+        {:else}
         <!-- カスタム除外 Glob パターン -->
         <div class="section">
           <div class="section-title">
@@ -358,6 +368,7 @@
             </button>
           </div>
         </div>
+        {/if}
       </div>
 
       <div class="modal-footer">
@@ -371,9 +382,46 @@
 {/if}
 
 <style>
+  .settings-nav {
+    display: flex;
+    gap: 5px;
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border-color);
+    flex-wrap: wrap;
+  }
+
+  .settings-nav button {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 12px;
+    border: 0;
+    border-radius: 7px;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 13px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .settings-nav button:hover {
+    background: var(--bg-surface-elevated);
+  }
+
+  .settings-nav .active {
+    background: var(--accent-purple-bg);
+    color: var(--lavender);
+  }
+
+  .section + .section {
+    border-top: 1px solid var(--border-color);
+    padding-top: 18px;
+  }
+
   .modal-card {
     width: 100%;
-    max-width: 620px;
+    max-width: 700px;
+    min-height: min(440px, 80dvh);
     max-height: 85vh;
     display: flex;
     flex-direction: column;
@@ -384,7 +432,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
+    padding: 16px 20px;
     border-bottom: 1px solid var(--border-color);
     background: var(--bg-surface-elevated);
   }
@@ -396,9 +444,9 @@
   }
 
   .header-title h2 {
-    font-family: var(--font-mono);
-    font-size: 0.9rem;
-    font-weight: 600;
+    font-family: var(--font-sans);
+    font-size: 1.1rem;
+    font-weight: 650;
     color: var(--text-main);
   }
 
@@ -407,7 +455,8 @@
   }
 
   .modal-body {
-    padding: 14px;
+    padding: 22px;
+    flex: 1;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -427,9 +476,9 @@
   }
 
   .section h3 {
-    font-family: var(--font-mono);
-    font-size: 0.8rem;
-    font-weight: 700;
+    font-family: var(--font-sans);
+    font-size: 0.95rem;
+    font-weight: 650;
     letter-spacing: 0.03em;
     color: var(--text-main);
   }
@@ -437,7 +486,7 @@
   .section-desc {
     font-size: 0.75rem;
     color: var(--text-muted);
-    margin-bottom: 6px;
+    margin: 4px 0 12px;
   }
 
   .path-list {
@@ -460,7 +509,7 @@
 
   .path-val {
     font-family: var(--font-mono);
-    color: #38bdf8;
+    color: var(--text-muted);
     flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
