@@ -7,7 +7,7 @@
 
   $: isBatch = progress.totalRepos > 1;
   $: percentage = progress.totalRepos > 0
-    ? Math.min(100, Math.round(((progress.isFinished ? progress.totalRepos : progress.currentIndex - 0.5) / progress.totalRepos) * 100))
+    ? Math.min(100, Math.round(((progress.isFinished ? progress.totalRepos : progress.currentIndex - (progress.completed ? 0 : 0.5)) / progress.totalRepos) * 100))
     : 0;
 
   function formatBytes(bytes: number): string {
@@ -41,8 +41,8 @@
   </div>
 
   <div class="detail-row">
-    <span class="repo-name">{progress.currentRepo}</span>
-    <span class="step-msg">{progress.step}</span>
+    <span class="repo-name" title={progress.currentRepo}>{progress.currentRepo}</span>
+    <span class="step-msg" title={progress.step}>{progress.step}</span>
     <span class="percent-text">{percentage}%</span>
   </div>
 
@@ -63,9 +63,9 @@
   .progress-banner { margin-bottom: 12px; padding: 10px 14px; background: var(--bg-surface); border: 1px solid var(--accent-blue); border-radius: var(--radius-md); box-shadow: 0 4px 12px rgba(0,0,0,.4); animation: fadeIn .2s ease-out; flex-shrink: 0; }
   .progress-banner.finished { border-color: var(--accent-green); }
   .banner-header, .detail-row, .header-right, .title-group, .stats-group, .file-stats { display: flex; align-items: center; }
-  .banner-header { justify-content: space-between; margin-bottom: 6px; }
+  .banner-header { justify-content: space-between; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
   .title-group { gap: 8px; }
-  .header-right { gap: 10px; }
+  .header-right { gap: 10px; min-width: 0; margin-left: auto; }
   .stats-group { gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   .title { font-family: var(--font-mono); font-weight: 700; font-size: .88rem; color: var(--text-main); }
   .stat-tag { display: inline-flex; align-items: center; gap: 3px; font-family: var(--font-mono); font-size: .72rem; padding: 1px 6px; border-radius: var(--radius-sm); }
@@ -76,10 +76,10 @@
   .close-btn { display: flex; align-items: center; padding: 2px; color: var(--text-muted); background: none; border: none; border-radius: var(--radius-sm); cursor: pointer; }
   .close-btn:hover { color: var(--text-main); background: var(--bg-surface-elevated); }
   .detail-row { gap: 8px; margin-bottom: 6px; font-family: var(--font-mono); font-size: .76rem; }
-  .repo-name { color: var(--accent-cyan); font-weight: 600; }
+  .repo-name { max-width: 50%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent-cyan); font-weight: 600; }
   .step-msg { flex: 1; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .percent-text { color: var(--text-dim); font-weight: 600; }
-  .file-stats { gap: 12px; margin-bottom: 7px; color: var(--text-dim); font-family: var(--font-mono); font-size: .7rem; }
+  .file-stats { flex-wrap: wrap; gap: 6px 12px; margin-bottom: 7px; color: var(--text-dim); font-family: var(--font-mono); font-size: .7rem; }
   .file-stats span { display: inline-flex; align-items: center; gap: 4px; }
   .progress-bar-track { width: 100%; height: 6px; overflow: hidden; position: relative; background: var(--bg-surface-elevated); border: 1px solid var(--border-color); border-radius: 3px; }
   .progress-bar-fill { height: 100%; position: relative; background: linear-gradient(90deg,var(--accent-blue),var(--accent-cyan)); border-radius: 3px; transition: width .3s ease; }

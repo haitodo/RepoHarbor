@@ -22,6 +22,8 @@
   export let userCategories: string[] = [];
   export let searchQuery: string = '';
   export let onBackupSingle: (repo: MatchedRepo) => void;
+  export let onLinkBackup: (repo: MatchedRepo) => void;
+  export let hasAvailableBackups: boolean;
   export let onOpenExplorer: (path: string) => void;
   export let onOpenBackupExplorer: ((path: string) => void) | undefined = undefined;
   export let onBackupSelected: ((repos: MatchedRepo[]) => void) | undefined = undefined;
@@ -31,7 +33,7 @@
   export let onBackupSelectedUnified: ((selectedRepos: MatchedRepo[], selectedTargets: CustomBackupTarget[]) => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
-  export let activeRepoName: string | null = null;
+  export let activeId: string | null = null;
   export let activeStep: string | null = null;
 
   type ViewMode = 'grid' | 'compact' | 'table';
@@ -371,9 +373,15 @@
   {:else if viewMode === 'table'}
     <div class="repo-table-container geek-panel">
       <table class="repo-table">
+        <colgroup>
+          <col class="select-col"/><col class="status-col"/><col class="type-col"/>
+          <col class="name-col"/><col class="source-col"/><col/><col class="detail-col"/>
+          <col class="date-col"/><col class="actions-col"/>
+        </colgroup>
         <thead>
           <tr>
-            <th style="width: 32px; text-align: center;">
+            <th class="select-header">
+              <label>
               <input 
                 type="checkbox" 
                 checked={allFilteredSelected}
@@ -381,12 +389,14 @@
                 on:change={toggleSelectAllFiltered}
                 title="表示中の全選択 / 解除"
               />
+              <span class="select-label">表示中を全選択</span>
+              </label>
             </th>
             <th class="clickable-header" on:click={() => toggleSort('needs-backup')}>
               <span>同期ステータス</span>
               {#if sortBy === 'needs-backup'}<span class="sort-arrow">▼</span>{/if}
             </th>
-            <th>種別</th>
+            <th>種別 / Git 状態</th>
             <th class="clickable-header" on:click={() => toggleSort('name-asc')}>
               <span>対象名</span>
               {#if sortBy === 'name-asc'}<span class="sort-arrow">▲</span>{:else if sortBy === 'name-desc'}<span class="sort-arrow">▼</span>{/if}
@@ -409,11 +419,12 @@
               selected={selectedRepoIds.has(repo.id)}
               onToggleSelect={toggleSelectRepo}
               onBackup={onBackupSingle}
+              {onLinkBackup} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
               onOpenExplorer={onOpenExplorer}
               {onOpenBackupExplorer}
               {isBackingUp}
               {isDriveConnected}
-              {activeRepoName}
+              {activeId}
               {activeStep}
             />
           {/each}
@@ -431,7 +442,7 @@
               onDelete={(t) => onDeleteCustomTarget && onDeleteCustomTarget(t)}
               {isBackingUp}
               {isDriveConnected}
-              activeTargetName={activeRepoName}
+              {activeId}
               {activeStep}
             />
           {/each}
@@ -447,11 +458,12 @@
           selected={selectedRepoIds.has(repo.id)}
           onToggleSelect={toggleSelectRepo}
           onBackup={onBackupSingle} 
+          {onLinkBackup} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
           onOpenExplorer={onOpenExplorer}
           {onOpenBackupExplorer}
           {isBackingUp}
           {isDriveConnected}
-          {activeRepoName}
+          {activeId}
           {activeStep}
           compact={viewMode === 'compact'}
         />
@@ -470,7 +482,7 @@
           onDelete={(t) => onDeleteCustomTarget && onDeleteCustomTarget(t)}
           {isBackingUp}
           {isDriveConnected}
-          activeTargetName={activeRepoName}
+          {activeId}
           {activeStep}
           compact={viewMode === 'compact'}
         />
@@ -483,6 +495,7 @@
   .repo-list-container {
     margin-top: 29px;
     min-width: 0;
+    container: library / inline-size;
   }
 
   .tabs-bar, .toolbar-right, .list-title, .selection-info, .selection-actions, .sort-box, .view-mode-toggle {

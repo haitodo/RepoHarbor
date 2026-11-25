@@ -82,19 +82,23 @@ pub fn save_settings(app: &tauri::AppHandle, mut next: AppConfig) -> Result<(), 
     save_config(app, &next)
 }
 
-pub fn save_target_results(
+pub fn save_target_result(
     app: &tauri::AppHandle,
-    targets: &[CustomBackupTarget],
-) -> Result<(), String> {
+    result: &CustomBackupTarget,
+) -> Result<Option<CustomBackupTarget>, String> {
     let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
     let mut config = load_config(app)?;
-    let updates: std::collections::HashMap<_, _> = targets.iter().map(|t| (&t.id, t)).collect();
-    for target in &mut config.custom_targets {
-        if let Some(update) = updates.get(&target.id).filter(|t| same_target(t, target)) {
-            copy_backup_status(update, target);
-        }
-    }
-    save_config(app, &config)
+    let Some(target) = config
+        .custom_targets
+        .iter_mut()
+        .find(|t| t.id == result.id && same_target(t, result))
+    else {
+        return Ok(None);
+    };
+    copy_backup_status(result, target);
+    let updated = target.clone();
+    save_config(app, &config)?;
+    Ok(Some(updated))
 }
 
 /// 設定ファイルを物理保存

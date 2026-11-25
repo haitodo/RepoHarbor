@@ -4,6 +4,7 @@ pub mod config;
 pub mod github;
 pub mod matcher;
 pub mod models;
+mod repo_storage;
 pub mod scanner;
 pub mod state;
 
@@ -21,6 +22,7 @@ pub fn run() {
             scan_local,
             fetch_github,
             match_all_repos,
+            match_repository_list,
             backup_single_repo,
             backup_batch,
             backup_targets,

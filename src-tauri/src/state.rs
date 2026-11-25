@@ -8,6 +8,22 @@ use tauri::Manager;
 
 static STATE_IO: Mutex<()> = Mutex::new(());
 
+/// Hold this file open across binding changes, copying, and the final state write.
+pub fn lock_repository_destination(dest: &Path) -> Result<fs::File, String> {
+    let dir = dest.join("Config");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("repository-backup.lock"))
+        .map_err(|e| e.to_string())?;
+    file.try_lock()
+        .map_err(|e| format!("保存先のバックアップ用ロックを取得できません: {e}"))?;
+    Ok(file)
+}
+
 fn shadow_path(app: &tauri::AppHandle, dest: &str) -> Result<PathBuf, String> {
     let key = if cfg!(windows) {
         dest.replace('\\', "/").to_lowercase()

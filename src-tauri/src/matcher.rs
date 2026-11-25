@@ -5,7 +5,7 @@ use crate::models::{
 use chrono::TimeZone;
 use std::collections::HashMap;
 
-use sha2::{Digest, Sha256};
+use crate::repo_storage::{mirror_folder, recorded_folder};
 use std::path::{Path, PathBuf};
 
 pub fn local_id(path: &str) -> String {
@@ -17,38 +17,26 @@ pub fn local_id(path: &str) -> String {
     format!("worktree:{path}")
 }
 
-/// Keep worktrees and remote mirrors independent even when their display names coincide.
-pub fn storage_name(repo: &MatchedRepo) -> String {
-    let name = repo
-        .local_path
-        .as_deref()
-        .and_then(|p| Path::new(p).file_name()?.to_str())
-        .unwrap_or(&repo.name);
-    let label: String = name
-        .chars()
-        .filter(|c| c.is_alphanumeric() || "-_.".contains(*c))
-        .take(36)
-        .collect();
-    let hash = Sha256::digest(repo.id.as_bytes());
-    let digest = format!("{hash:x}");
-    format!("{label}-{}", &digest[..24])
-}
-
-pub fn output_paths(repo: &MatchedRepo, dest: &Path) -> (PathBuf, PathBuf) {
-    let name = storage_name(repo);
-    let suffix = if repo.local_path.is_some() {
-        "bundle"
+pub fn output_paths(
+    repo: &MatchedRepo,
+    dest: &Path,
+    entry: Option<&BackupStateEntry>,
+) -> Option<(PathBuf, PathBuf)> {
+    let (name, suffix) = if repo.local_path.is_some() {
+        (recorded_folder(entry?)?.to_owned(), "bundle")
     } else {
-        "git"
+        (mirror_folder(repo), "git")
     };
-    (
+    Some((
         dest.join("Repositories").join(&name),
         dest.join("GitMirror").join(format!("{name}.{suffix}")),
-    )
+    ))
 }
 
 pub fn outputs_exist(repo: &MatchedRepo, dest: &Path, state: Option<&BackupStateEntry>) -> bool {
-    let (source, history) = output_paths(repo, dest);
+    let Some((source, history)) = output_paths(repo, dest, state) else {
+        return false;
+    };
     if repo.local_path.is_some() {
         source.is_dir()
             && (history.is_file()
@@ -192,8 +180,7 @@ pub fn match_with_excludes(
             .map(|l| local_id(&l.path))
             .unwrap_or_else(|| format!("github:{}", remote.as_deref().unwrap()));
         let state = backup_state.get(&id);
-        // Legacy name-only records can be displayed when unambiguous. A connected
-        // destination gets a separately identified backup before it is considered current.
+        // A legacy record can supply display history before its source is confirmed.
         let display_state = state
             .or_else(|| {
                 remote
@@ -235,6 +222,10 @@ pub fn match_with_excludes(
             local_git_status: local.map(|l| l.git_status_summary.clone()),
             last_backup,
             backup_path: None,
+            backup_folder: state
+                .filter(|s| s.source == "Local")
+                .and_then(recorded_folder)
+                .map(str::to_owned),
         };
         if let Some(dest) = dest {
             repo.needs_backup |= state.is_none() || !outputs_exist(&repo, dest, state);
@@ -248,13 +239,7 @@ pub fn match_with_excludes(
                 })
                 .map(|p| p.to_string_lossy().into_owned());
         }
-        if !repo.needs_backup {
-            repo.status = match repo.source {
-                SourceType::GitHub => RepoSyncStatus::RemoteOnly,
-                SourceType::Both => RepoSyncStatus::UpToDate,
-                SourceType::Local => RepoSyncStatus::LocalOnly,
-            };
-        }
+        repo.set_needs_backup(repo.needs_backup);
         result.push(repo);
     }
     result.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
@@ -400,10 +385,16 @@ mod tests {
             None,
         );
         assert_eq!(repos.len(), 3);
+        let mut state = BackupStateMap::new();
+        for repo in &repos {
+            crate::repo_storage::bind_backup(repo, &mut state, &[], None).unwrap();
+        }
         assert_eq!(
             repos
                 .iter()
-                .map(storage_name)
+                .map(|r| output_paths(r, Path::new("backup"), state.get(&r.id))
+                    .unwrap()
+                    .1)
                 .collect::<std::collections::HashSet<_>>()
                 .len(),
             3

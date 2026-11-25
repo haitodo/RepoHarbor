@@ -25,10 +25,10 @@
   export let onToggleSelect: ((target: CustomBackupTarget) => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
-  export let activeTargetName: string | null = null;
+  export let activeId: string | null = null;
   export let activeStep: string | null = null;
 
-  $: isCurrentProcessing = activeTargetName === target.name;
+  $: isCurrentProcessing = activeId === target.id;
 
   function formatBytes(bytes: number): string {
     if (bytes === 0) return '0 B';
@@ -77,11 +77,11 @@
     />
   </td>
 
-  <td class="col-status">
+  <td class="col-status" data-label="同期ステータス">
     {#if isCurrentProcessing}
-      <span class="badge badge-processing">
+      <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
         <RefreshCw size={10} class="spin" />
-        {activeStep || 'バックアップ中...'}
+        保存中
       </span>
     {:else if !target.enabled}
       <span class="badge badge-disabled">無効</span>
@@ -92,7 +92,7 @@
     {/if}
   </td>
 
-  <td class="col-type">
+  <td class="col-type" data-label="種別">
     <span class="type-pill">
       {#if target.isDirectory}
         <Folder size={11} class="type-icon folder" /> フォルダ
@@ -104,7 +104,7 @@
     </span>
   </td>
 
-  <td class="col-name">
+  <td class="col-name" title={target.name}>
     <div class="target-name-box">
       <span class="target-name">{target.name}</span>
       {#if target.description}
@@ -113,7 +113,7 @@
     </div>
   </td>
 
-  <td class="col-category">
+  <td class="col-category" data-label="カテゴリ" title={getCategoryLabel(target.category)}>
     <span class="category-pill {getCategoryColor(target.category)}">
       <Tag size={9} />
       <span>{getCategoryLabel(target.category)}</span>
@@ -125,7 +125,7 @@
     {/if}
   </td>
 
-  <td class="col-path" title={target.sourcePaths && target.sourcePaths.length > 1 ? target.sourcePaths.join('\n') : target.path}>
+  <td class="col-path" data-label="パス" title={target.sourcePaths && target.sourcePaths.length > 1 ? target.sourcePaths.join('\n') : target.path}>
     {#if target.sourcePaths && target.sourcePaths.length > 1}
       <span class="path-text">{target.sourcePaths[0]} 外 {target.sourcePaths.length - 1}件</span>
     {:else}
@@ -133,7 +133,7 @@
     {/if}
   </td>
 
-  <td class="col-stats">
+  <td class="col-stats" data-label="詳細">
     {#if target.isDirectory}
       <span class="stat-tag"><Database size={10} /> {target.lastTotalFiles > 0 ? `${target.lastTotalFiles}件 (${formatBytes(target.lastBytesCopied)})` : '-'}</span>
     {:else if target.sourcePaths && target.sourcePaths.length > 1}
@@ -143,7 +143,7 @@
     {/if}
   </td>
 
-  <td class="col-backup">
+  <td class="col-backup" data-label="最終バックアップ">
     <span class="date-text">
       {#if target.lastBackup}
         <Clock size={10} /> {new Date(target.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
@@ -319,7 +319,7 @@
 
   .path-text {
     color: #38bdf8;
-    max-width: 420px;
+    max-width: 100%;
     display: inline-block;
     white-space: nowrap;
     overflow: hidden;

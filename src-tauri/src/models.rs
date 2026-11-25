@@ -222,6 +222,53 @@ pub struct MatchedRepo {
     pub local_git_status: Option<String>,
     /// バックアップ先の実在パス (Repositories/<name> または GitMirror/<name>.bundle/.git)
     pub backup_path: Option<String>,
+    /// 保存先に記録されたローカル作業コピーの固定フォルダ名。
+    #[serde(default)]
+    pub backup_folder: Option<String>,
+}
+
+impl MatchedRepo {
+    pub fn set_needs_backup(&mut self, needed: bool) {
+        self.needs_backup = needed;
+        self.status = if needed {
+            RepoSyncStatus::BackupNeeded
+        } else {
+            match self.source {
+                SourceType::GitHub => RepoSyncStatus::RemoteOnly,
+                SourceType::Both => RepoSyncStatus::UpToDate,
+                SourceType::Local => RepoSyncStatus::LocalOnly,
+            }
+        };
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingBackup {
+    pub state_key: String,
+    pub folder: String,
+    pub previous_path: Option<String>,
+    pub github_repo: Option<String>,
+    pub last_backup: Option<String>,
+    pub suggested_for: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum BackupChoice {
+    New,
+    Existing { folder: String, state_key: String },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryList {
+    pub repos: Vec<MatchedRepo>,
+    pub available_backups: Vec<ExistingBackup>,
 }
 
 /// `backup_state.json` に記録するリポジトリごとのバックアップ状態
@@ -233,6 +280,10 @@ pub struct BackupStateEntry {
     pub source: String,
     pub bundle: Option<String>,
     pub repo_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
     #[serde(default)]
     pub worktree_version: Option<String>,
     #[serde(default)]
@@ -251,6 +302,10 @@ pub struct BackupResult {
     pub repo_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_repo: Option<LocalRepo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_repo: Option<MatchedRepo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_target: Option<CustomBackupTarget>,
     pub success: bool,
     pub skipped: bool,
     pub message: String,
@@ -288,6 +343,9 @@ impl BackupProgressPayload {
 #[serde(rename_all = "camelCase")]
 pub struct BackupProgressPayload {
     pub current_repo: String,
+    pub current_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed: Option<BackupResult>,
     pub current_index: usize,
     pub total_repos: usize,
     pub step: String,

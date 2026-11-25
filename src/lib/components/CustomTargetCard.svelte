@@ -25,11 +25,11 @@
   export let onToggleSelect: ((target: CustomBackupTarget) => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
-  export let activeTargetName: string | null = null;
+  export let activeId: string | null = null;
   export let activeStep: string | null = null;
   export let compact: boolean = false;
 
-  $: isCurrentProcessing = activeTargetName === target.name;
+  $: isCurrentProcessing = activeId === target.id;
 
   function formatBytes(bytes: number): string {
     if (bytes === 0) return '0 B';
@@ -92,9 +92,9 @@
 
     <div class="badges">
       {#if isCurrentProcessing}
-        <span class="badge badge-processing">
+        <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
           <RefreshCw size={10} class="spin" />
-          {activeStep || 'バックアップ中...'}
+          保存中
         </span>
       {:else if !target.enabled}
         <span class="badge badge-disabled">無効</span>
@@ -226,6 +226,7 @@
     border-radius: var(--radius-sm);
   }
   .target-card {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -306,6 +307,7 @@
   }
 
   .badges {
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 4px;
@@ -319,6 +321,7 @@
   }
 
   .category-pill {
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 3px;
@@ -327,6 +330,11 @@
     padding: 1px 5px;
     border-radius: var(--radius-sm);
     white-space: nowrap;
+  }
+
+  .category-pill span {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .cat-blue {
@@ -396,6 +404,7 @@
 
   .meta-details {
     display: flex;
+    flex-wrap: wrap;
     gap: 10px;
     font-family: var(--font-mono);
     font-size: 0.72rem;
@@ -425,6 +434,7 @@
 
   .actions-right {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 5px;
   }

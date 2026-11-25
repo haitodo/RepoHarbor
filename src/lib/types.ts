@@ -100,6 +100,23 @@ export interface MatchedRepo {
     needsBackup: boolean;
     localGitStatus?: string;
     backupPath?: string;
+    backupFolder?: string | null;
+}
+
+export interface ExistingBackup {
+    stateKey: string;
+    folder: string;
+    previousPath?: string;
+    githubRepo?: string;
+    lastBackup?: string;
+    suggestedFor: string[];
+}
+
+export type BackupChoice = { kind: 'new' } | { kind: 'existing'; folder: string; stateKey: string };
+
+export interface RepositoryList {
+    repos: MatchedRepo[];
+    availableBackups: ExistingBackup[];
 }
 
 export type SortOption =
@@ -113,6 +130,8 @@ export type SortOption =
 export interface BackupResult {
     repoName: string;
     localRepo?: LocalRepo;
+    updatedRepo?: MatchedRepo;
+    updatedTarget?: CustomBackupTarget;
     success: boolean;
     skipped: boolean;
     message: string;
@@ -127,6 +146,8 @@ export interface BackupResult {
 
 export interface BackupProgressPayload {
     currentRepo: string;
+    currentId: string;
+    completed?: BackupResult;
     currentIndex: number;
     totalRepos: number;
     step: string;

@@ -10,7 +10,8 @@
     Clock, 
     ExternalLink,
     Play,
-    RefreshCw
+    RefreshCw,
+    Link2
   } from '@lucide/svelte';
   import { getGithubUrl, openGithubUrl } from '#lib/utils.ts';
   import type { MatchedRepo } from '#lib/types.ts';
@@ -23,11 +24,13 @@
   export let onToggleSelect: ((repo: MatchedRepo) => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
-  export let activeRepoName: string | null = null;
+  export let activeId: string | null = null;
+  export let canLink: boolean;
+  export let onLinkBackup: (repo: MatchedRepo) => void;
   export let activeStep: string | null = null;
   export let compact: boolean = false;
 
-  $: isCurrentProcessing = activeRepoName === repo.name;
+  $: isCurrentProcessing = activeId === repo.id;
   $: githubUrl = getGithubUrl(repo);
 
 
@@ -74,15 +77,15 @@
       <span class="item-icon git-icon"><GitBranch size={17}/></span>
       <h3 class="name" title={repo.name}>{repo.name}</h3>
       {#if repo.owner}
-        <span class="owner">/{repo.owner}</span>
+        <span class="owner" title={repo.owner}>/{repo.owner}</span>
       {/if}
     </div>
 
     <div class="badges">
       {#if isCurrentProcessing}
-        <span class="badge badge-processing">
+        <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
           <RefreshCw size={10} class="spin" />
-          {activeStep || 'バックアップ中...'}
+          保存中
         </span>
       {:else}
         <span class="badge {syncBadge.class}">{syncBadge.text}</span>
@@ -156,6 +159,12 @@
       </button>
     {/if}
 
+    {#if canLink}
+      <button class="btn btn-secondary btn-sm" on:click={() => onLinkBackup(repo)} disabled={isBackingUp || !isDriveConnected} title="既存のバックアップを引き継ぐ">
+        <Link2 size={12} /><span>引き継ぐ</span>
+      </button>
+    {/if}
+
     {#if githubUrl}
       <button class="btn btn-secondary btn-sm" on:click={() => githubUrl && openGithubUrl(githubUrl)} title="GitHubを開く">
         <ExternalLink size={11} />
@@ -177,6 +186,7 @@
 
 <style>
   .repo-card {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -242,12 +252,17 @@
   }
 
   .owner {
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-family: var(--font-mono);
     font-size: 0.72rem;
     color: var(--text-dim);
   }
 
   .badges {
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 3px;

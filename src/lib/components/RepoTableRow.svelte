@@ -10,7 +10,8 @@
     Clock, 
     ExternalLink,
     Play,
-    RefreshCw
+    RefreshCw,
+    Link2
   } from '@lucide/svelte';
   import { getGithubUrl, openGithubUrl } from '#lib/utils.ts';
   import type { MatchedRepo } from '#lib/types.ts';
@@ -23,10 +24,12 @@
   export let onToggleSelect: ((repo: MatchedRepo) => void) | undefined = undefined;
   export let isBackingUp: boolean = false;
   export let isDriveConnected: boolean = true;
-  export let activeRepoName: string | null = null;
+  export let activeId: string | null = null;
+  export let canLink: boolean;
+  export let onLinkBackup: (repo: MatchedRepo) => void;
   export let activeStep: string | null = null;
 
-  $: isCurrentProcessing = activeRepoName === repo.name;
+  $: isCurrentProcessing = activeId === repo.id;
   $: githubUrl = getGithubUrl(repo);
 
   function getSyncBadge(status: string) {
@@ -70,18 +73,18 @@
     />
   </td>
 
-  <td class="col-status">
+  <td class="col-status" data-label="同期ステータス">
     {#if isCurrentProcessing}
-      <span class="badge badge-processing">
+      <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
         <RefreshCw size={10} class="spin" />
-        {activeStep || 'バックアップ中...'}
+        保存中
       </span>
     {:else}
       <span class="badge {syncBadge.class}">{syncBadge.text}</span>
     {/if}
   </td>
 
-  <td class="col-git-status">
+  <td class="col-git-status" data-label="Git の状態">
     {#if gitBadge && repo.localPath}
       <span class="badge {gitBadge.class}">{gitBadge.text}</span>
     {:else}
@@ -89,7 +92,7 @@
     {/if}
   </td>
 
-  <td class="col-name">
+  <td class="col-name" title={repo.owner ? repo.name + ' / ' + repo.owner : repo.name}>
     <div class="repo-name-box">
       <span class="repo-name">{repo.name}</span>
       {#if repo.owner}
@@ -104,7 +107,7 @@
     </div>
   </td>
 
-  <td class="col-source">
+  <td class="col-source" data-label="ソース">
     {#if repo.source === 'Local'}
       <span class="source-pill" title="ローカル環境のみ"><HardDrive size={10} /> ローカル</span>
     {:else if repo.source === 'GitHub'}
@@ -114,7 +117,7 @@
     {/if}
   </td>
 
-  <td class="col-path" title={repo.localPath || ''}>
+  <td class="col-path" data-label="パス" title={repo.localPath || ''}>
     {#if repo.localPath}
       <span class="path-text">{repo.localPath}</span>
     {:else}
@@ -122,7 +125,7 @@
     {/if}
   </td>
 
-  <td class="col-sha">
+  <td class="col-sha" data-label="SHA" title={repo.headSha}>
     {#if repo.headSha}
       <span class="sha-tag"><GitBranch size={10} /> {repo.headSha.slice(0, 7)}</span>
     {:else}
@@ -130,7 +133,7 @@
     {/if}
   </td>
 
-  <td class="col-backup">
+  <td class="col-backup" data-label="最終バックアップ">
     <span class="date-text">
       {#if repo.lastBackup}
         <Clock size={10} /> {new Date(repo.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
@@ -158,6 +161,12 @@
         >
           <HardDrive size={11} />
           <span>保存先</span>
+        </button>
+      {/if}
+
+      {#if canLink}
+        <button class="btn btn-secondary btn-xs" on:click={() => onLinkBackup(repo)} disabled={isBackingUp || !isDriveConnected} title="既存のバックアップを引き継ぐ">
+          <Link2 size={12} /><span>引き継ぐ</span>
         </button>
       {/if}
 
@@ -248,7 +257,7 @@
 
   .path-text {
     color: #38bdf8;
-    max-width: 480px;
+    max-width: 100%;
     display: inline-block;
     white-space: nowrap;
     overflow: hidden;
@@ -282,7 +291,7 @@
     gap: 4px;
     justify-content: flex-end;
     white-space: nowrap;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
 
   .repo-row.processing {

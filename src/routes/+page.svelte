@@ -6,6 +6,7 @@
   import type { LibraryView } from '#lib/types.ts';
   import Header from '#lib/components/Header.svelte';
   import RepoList from '#lib/components/RepoList.svelte';
+  import BackupLinkDialog from '#lib/components/BackupLinkDialog.svelte';
   import SettingsModal from '#lib/components/SettingsModal.svelte';
   import TargetEditModal from '#lib/components/TargetEditModal.svelte';
   import LogViewerModal from '#lib/components/LogViewerModal.svelte';
@@ -17,7 +18,7 @@
     GitHubRepo, 
     BackupResult, 
     BackupProgressPayload,
-    CustomBackupTarget
+    CustomBackupTarget, BackupChoice, ExistingBackup, RepositoryList
   } from '#lib/types.ts';
   import '../app.css';
 
@@ -35,6 +36,8 @@
   let localRepos: LocalRepo[] = [];
   let githubRepos: GitHubRepo[] = [];
   let matchedRepos: MatchedRepo[] = [];
+  let availableBackups: ExistingBackup[] = [];
+  let backupPrompt: { repo: MatchedRepo; backups: ExistingBackup[]; resolve: (choice: BackupChoice | null) => void } | null = null;
   let customTargets: CustomBackupTarget[] = [];
   let logs: string[] = [];
 
@@ -73,6 +76,12 @@
   let toastTimer: ReturnType<typeof setTimeout>;
   let matchRequest = 0;
   let statusRequest = 0;
+  let resultRevision = 0;
+  const repoRevisions = new Map<string, number>();
+  const targetRevisions = new Map<string, number>();
+  const localRevisions = new Map<string, number>();
+  let runDestination = '';
+  const completedIds = new Set<string>();
   let unlistenProgress: UnlistenFn | null = null;
 
   function showToast(msg: string, type: 'success' | 'error' | 'info' = 'info') {
@@ -99,6 +108,7 @@
 
   onMount(async () => {
     unlistenProgress = await listen<BackupProgressPayload>('backup-progress', (event) => {
+      if (event.payload.completed) applyBackupResults([event.payload.completed]);
       backupProgress = event.payload;
     });
 
@@ -120,6 +130,7 @@
 
   onDestroy(() => {
     disposed = true;
+    backupPrompt?.resolve(null);
     clearTimeout(toastTimer);
     if (unlistenProgress) {
       unlistenProgress();
@@ -140,12 +151,13 @@
 
   async function checkCustomTargetsStatus() {
     const request = ++statusRequest;
+    const since = resultRevision;
     try {
       const targets = await invoke<CustomBackupTarget[]>('check_custom_targets_status', {
         backupDest: config.backupDestination || ''
       });
       if (request !== statusRequest) return;
-      customTargets = targets;
+      customTargets = keepCompleted(targets, customTargets, targetRevisions, since, t => t.id);
       config = { ...config, customTargets };
     } catch (e) {
       console.error('カスタムターゲット変更確認エラー:', e);
@@ -199,8 +211,10 @@
   async function handleScanLocal(refresh = true) {
     if (isScanningLocal) return;
     isScanningLocal = true;
+    const since = resultRevision;
     try {
-      localRepos = await invoke<LocalRepo[]>('scan_local', { paths: config.scanPaths });
+      const scanned = await invoke<LocalRepo[]>('scan_local', { paths: config.scanPaths });
+      localRepos = keepCompleted(scanned, localRepos, localRevisions, since, r => r.path);
       if (refresh) await Promise.all([checkDriveConnected(), rematch(), checkCustomTargetsStatus()]);
       const offlineCount = localRepos.filter(r => r.gitStatusSummary === 'Offline').length;
       if (offlineCount > 0) {
@@ -235,22 +249,86 @@
 
   async function rematch() {
     const request = ++matchRequest;
+    const since = resultRevision;
     try {
-      const repos = await invoke<MatchedRepo[]>('match_all_repos', {
+      const library = await invoke<RepositoryList>('match_repository_list', {
         githubRepos,
         localRepos,
         backupDest: config.backupDestination,
         customExcludes: config.customExcludePatterns
       });
-      if (request === matchRequest) matchedRepos = repos;
+      if (request !== matchRequest) return;
+      matchedRepos = keepCompleted(library.repos, matchedRepos, repoRevisions, since, r => r.id);
+      const used = new Set(matchedRepos.filter(r => r.localGitStatus !== 'Offline').map(r => r.backupFolder));
+      availableBackups = library.availableBackups.filter(b => !used.has(b.folder));
     } catch (e) {
       if (request === matchRequest) showToast(`リポジトリ照合エラー: ${e}`, 'error');
     }
   }
 
+  // A scan started before a completed copy may still be reading other targets.
+  function keepCompleted<T>(incoming: T[], current: T[], revisions: Map<string, number>, since: number, key: (row: T) => string) {
+    if (since === resultRevision) return incoming;
+    const newer = new Map(current.filter(r => (revisions.get(key(r)) ?? 0) > since).map(r => [key(r), r]));
+    return incoming.map(r => newer.get(key(r)) ?? r);
+  }
+
   function applyBackupResults(results: BackupResult[]) {
-    const updates = new Map(results.flatMap(r => r.localRepo ? [[r.localRepo.path, r.localRepo] as const] : []));
-    if (updates.size) localRepos = localRepos.map(r => updates.get(r.path) ?? r);
+    const repos = new Map<string, MatchedRepo>();
+    const targets = new Map<string, CustomBackupTarget>();
+    const locals = new Map<string, LocalRepo>();
+    const used = new Set<string>();
+    for (const { updatedRepo, updatedTarget, localRepo } of results) {
+      if (runDestination !== config.backupDestination && !updatedTarget?.customDestination?.trim()) continue;
+      const id = updatedRepo?.id ?? updatedTarget?.id;
+      if (!id || completedIds.has(id)) continue;
+      completedIds.add(id);
+      const revision = ++resultRevision;
+      if (updatedRepo) {
+        repoRevisions.set(updatedRepo.id, revision);
+        repos.set(updatedRepo.id, updatedRepo);
+        if (updatedRepo.backupFolder) used.add(updatedRepo.backupFolder);
+      }
+      if (updatedTarget) {
+        targetRevisions.set(updatedTarget.id, revision);
+        targets.set(updatedTarget.id, updatedTarget);
+      }
+      if (localRepo) {
+        localRevisions.set(localRepo.path, revision);
+        locals.set(localRepo.path, localRepo);
+      }
+    }
+    if (repos.size) matchedRepos = matchedRepos.map(r => repos.get(r.id) ?? r);
+    if (used.size) availableBackups = availableBackups.filter(b => !used.has(b.folder));
+    if (locals.size) localRepos = localRepos.map(r => locals.get(r.path) ?? r);
+    if (targets.size) {
+      customTargets = customTargets.map(t => targets.get(t.id) ?? t);
+      config = { ...config, customTargets };
+    }
+  }
+
+  async function chooseBackups(repos: MatchedRepo[], manual = false) {
+    const choices: Record<string, BackupChoice> = {};
+    const claimed = new Set<string>();
+    for (const repo of repos) {
+      if (!repo.localPath || (repo.backupFolder && !manual)) continue;
+      const backups = availableBackups.filter(b => !claimed.has(b.folder));
+      if (manual && !backups.length) {
+        showToast('引き継げるバックアップが見つかりませんでした。', 'info');
+        return null;
+      }
+      if (!backups.length || (!manual && !backups.some(b => b.suggestedFor.includes(repo.id)))) continue;
+      const choice = await new Promise<BackupChoice | null>(resolve => { backupPrompt = { repo, backups, resolve }; });
+      if (!choice) return null;
+      choices[repo.id] = choice;
+      if (choice.kind === 'existing') claimed.add(choice.folder);
+    }
+    return choices;
+  }
+
+  function closeBackupPrompt(choice: BackupChoice | null) {
+    backupPrompt?.resolve(choice);
+    backupPrompt = null;
   }
 
   async function beginBackup(needsGlobal: boolean) {
@@ -261,6 +339,8 @@
       return false;
     }
     isBackingUp = true;
+    completedIds.clear();
+    runDestination = config.backupDestination;
     if (needsGlobal && !await checkDriveConnected()) {
       isBackingUp = false;
       showToast(`保存先 (${config.backupDestination}) にアクセスできません。`, 'error');
@@ -269,10 +349,13 @@
     return true;
   }
 
-  async function handleBackupSingle(repo: MatchedRepo) {
+  async function handleBackupSingle(repo: MatchedRepo, manual = false) {
     if (!await beginBackup(true)) return;
+    const choices = await chooseBackups([repo], manual);
+    if (!choices) { isBackingUp = false; return; }
     backupProgress = {
       currentRepo: repo.name,
+      currentId: repo.id,
       currentIndex: 1,
       totalRepos: 1,
       step: '開始準備中...',
@@ -284,7 +367,8 @@
     try {
       const res = await invoke<BackupResult>('backup_single_repo', {
         repo,
-        backupDest: config.backupDestination,
+        choice: choices[repo.id],
+        backupDest: runDestination,
         customExcludes: config.customExcludePatterns
       });
 
@@ -296,10 +380,11 @@
       } else {
         showToast(`${repo.name} バックアップ失敗: ${res.message}`, 'error');
       }
-      await rematch();
+      if (!res.success || choices[repo.id]?.kind === 'existing') void rematch();
     } catch (e) {
       showToast(`バックアップエラー: ${e}`, 'error');
       backupProgress = null;
+      void rematch();
     } finally {
       isBackingUp = false;
     }
@@ -368,6 +453,7 @@
     if (!await beginBackup(!hasCustom)) return;
     backupProgress = {
       currentRepo: target.name,
+      currentId: target.id,
       currentIndex: 1,
       totalRepos: 1,
       step: '差分検査準備中...',
@@ -384,8 +470,9 @@
     try {
       const res = await invoke<BackupResult>('backup_single_custom_target', {
         target,
-        backupDest: config.backupDestination || ''
+        backupDest: runDestination
       });
+      applyBackupResults([res]);
 
       if (res.skipped) {
         showToast(`${target.name}: 差分なし（全件スキップ）。`, 'info');
@@ -394,7 +481,6 @@
       } else {
         showToast(`${target.name} バックアップ失敗: ${res.message}`, 'error');
       }
-      await checkCustomTargetsStatus();
     } catch (e) {
       showToast(`バックアップエラー: ${e}`, 'error');
       backupProgress = null;
@@ -425,8 +511,11 @@
 
     const needsGlobal = selectedRepos.length > 0 || selectedCustoms.some(t => !t.customDestination || !t.customDestination.trim());
     if (!await beginBackup(needsGlobal)) return;
+    const choices = await chooseBackups(selectedRepos);
+    if (!choices) { isBackingUp = false; return; }
     backupProgress = {
       currentRepo: selectedRepos[0]?.name || selectedCustoms[0]?.name || '',
+      currentId: selectedRepos[0]?.id || selectedCustoms[0]?.id || '',
       currentIndex: 1,
       totalRepos: totalCount,
       step: '選択差分保存の準備中...',
@@ -438,8 +527,8 @@
 
     try {
       const results = await invoke<BackupResult[]>('backup_targets', {
-        repos: selectedRepos, targets: selectedCustoms,
-        backupDest: config.backupDestination, customExcludes: config.customExcludePatterns
+        repos: selectedRepos, targets: selectedCustoms, choices,
+        backupDest: runDestination, customExcludes: config.customExcludePatterns
       });
       applyBackupResults(results);
       const totalSkipped = results.filter(r => r.skipped).length;
@@ -450,11 +539,13 @@
       if (totalSkipped > 0) msg += ` (${totalSkipped} 件スキップ)`;
       if (totalFailed > 0) msg += ` [${totalFailed} 件失敗]`;
       showToast(msg, totalFailed > 0 ? 'error' : 'success');
+      if (selectedRepos.length && (totalFailed || Object.values(choices).some(c => c.kind === 'existing'))) void rematch();
 
-      await Promise.all([selectedRepos.length && rematch(), selectedCustoms.length && checkCustomTargetsStatus()]);
     } catch (e) {
       showToast(`選択差分保存エラー: ${e}`, 'error');
       backupProgress = null;
+      if (selectedRepos.length) void rematch();
+      if (selectedCustoms.length) void checkCustomTargetsStatus();
     } finally {
       isBackingUp = false;
     }
@@ -508,6 +599,8 @@
       viewMode={config.viewMode || 'grid'}
       onViewModeChange={handleViewModeChange}
       onBackupSingle={handleBackupSingle}
+      onLinkBackup={(repo) => handleBackupSingle(repo, true)}
+      hasAvailableBackups={availableBackups.length > 0}
       onBackupSelected={(repos) => handleBackupSelectedUnified(repos, [])}
       onBackupCustomTarget={handleBackupSingleCustomTarget}
       onEditCustomTarget={handleEditCustomTarget}
@@ -517,7 +610,7 @@
       onOpenBackupExplorer={handleOpenExplorer}
       {isBackingUp}
       {isDriveConnected}
-      activeRepoName={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.currentRepo : null}
+      activeId={isBackingUp && backupProgress && !backupProgress.isFinished && !backupProgress.completed ? backupProgress.currentId : null}
       activeStep={isBackingUp && backupProgress && !backupProgress.isFinished ? backupProgress.step : null}
     />
     </div>
@@ -540,6 +633,12 @@
       onClose={() => isTargetEditOpen = false}
       onSave={handleSaveCustomTarget}
     />
+  {/if}
+
+  {#if backupPrompt}
+    {#key backupPrompt.repo.id}
+      <BackupLinkDialog repo={backupPrompt.repo} backups={backupPrompt.backups} onChoose={closeBackupPrompt}/>
+    {/key}
   {/if}
 
   {#if isSettingsOpen}
@@ -570,6 +669,7 @@
     min-width: 0;
     min-height: 0;
     overflow: auto;
+    scrollbar-gutter: stable;
   }
 
   .workspace-inner {
@@ -598,6 +698,8 @@
     position: fixed;
     bottom: 20px;
     right: 20px;
+    max-width: calc(100vw - 40px);
+    overflow-wrap: anywhere;
     padding: 10px 16px;
     border-radius: var(--radius-sm);
     font-family: var(--font-sans);

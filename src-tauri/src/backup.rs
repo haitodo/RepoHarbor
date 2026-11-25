@@ -1,7 +1,8 @@
-use crate::matcher::{local_changed, outputs_exist, storage_name};
+use crate::matcher::{local_changed, output_paths, outputs_exist};
 use crate::models::{
     BackupResult, BackupStateEntry, BackupStateMap, CustomBackupTarget, MatchedRepo,
 };
+use crate::repo_storage::{bind_backup, github_repo};
 use crate::scanner::inspect_git_repository;
 use chrono::Local;
 use filetime::{set_file_mtime, FileTime};
@@ -201,11 +202,15 @@ where
         message,
         ..Default::default()
     };
-    let storage = storage_name(repo);
-    let repos_dir = dest_path.join("Repositories").join(&storage);
+    if let Err(error) = bind_backup(repo, state_map, &[], None) {
+        return fail(error);
+    }
+    let previous = state_map.get(&repo.id);
+    let Some((repos_dir, history_path)) = output_paths(repo, dest_path, previous) else {
+        return fail("記録されたバックアップ先が無効です。".into());
+    };
     let mirrors_dir = dest_path.join("GitMirror");
     let logs_dir = dest_path.join("Logs");
-    let previous = state_map.get(&repo.id);
     let local = if let Some(path) = &repo.local_path {
         let path = Path::new(path);
         if let Err(e) = check_separate_directories(path, &repos_dir) {
@@ -242,7 +247,7 @@ where
         || local
             .as_ref()
             .is_some_and(|l| previous.is_some_and(|s| s.refs_version == l.refs_version))
-            && mirrors_dir.join(format!("{storage}.bundle")).is_file();
+            && history_path.is_file();
 
     if let Err(error) = fs::create_dir_all(&mirrors_dir).and_then(|_| fs::create_dir_all(&logs_dir))
     {
@@ -322,7 +327,14 @@ where
 
             // 1. ローカルソースコードの差分コピー
             on_step("ソースファイルコピー中...");
-            match copy_local_source_files(local_path, &repos_dir, &compiled_patterns, !unchanged) {
+            let verify_all = previous.is_none_or(|s| s.worktree_version.is_none());
+            match copy_local_source_files(
+                local_path,
+                &repos_dir,
+                &compiled_patterns,
+                !unchanged,
+                verify_all,
+            ) {
                 Ok(stats) => {
                     result.source_files_copied = stats.copied;
                     result.files_checked = stats.checked;
@@ -339,8 +351,7 @@ where
 
             // 2. git bundle による Git 履歴バックアップ
 
-            let bundle_name = format!("{storage}.bundle");
-            let bundle_path = mirrors_dir.join(&bundle_name);
+            let bundle_name = history_path.file_name().unwrap().to_string_lossy();
 
             if history_current {
                 if !no_refs {
@@ -348,7 +359,7 @@ where
                 }
             } else {
                 on_step("Git bundle 生成中...");
-                match create_git_bundle(local_path, &bundle_path) {
+                match create_git_bundle(local_path, &history_path) {
                     Ok(_) => {
                         result.bundle_created = true;
                         bundle_rel_path = Some(format!("GitMirror/{}", bundle_name));
@@ -370,11 +381,13 @@ where
     } else if let Some(ref remote_url) = repo.remote_url {
         // ローカル無し: git clone --mirror または git remote update
         on_step("リモートミラー同期中...");
-        let mirror_repo_dir = mirrors_dir.join(format!("{storage}.git"));
-        match sync_remote_mirror(remote_url, &mirror_repo_dir, github_token) {
+        match sync_remote_mirror(remote_url, &history_path, github_token) {
             Ok(_) => {
                 result.bundle_created = true;
-                bundle_rel_path = Some(format!("GitMirror/{storage}.git"));
+                bundle_rel_path = Some(format!(
+                    "GitMirror/{}",
+                    history_path.file_name().unwrap().to_string_lossy()
+                ));
             }
             Err(e) => {
                 result.success = false;
@@ -414,7 +427,9 @@ where
                 "GitHub".to_string()
             },
             bundle: bundle_rel_path,
-            repo_dir: local.as_ref().map(|_| format!("Repositories/{storage}")),
+            repo_dir: local.as_ref().and_then(|_| previous?.repo_dir.clone()),
+            source_path: repo.local_path.clone(),
+            github_repo: github_repo(repo.remote_url.as_deref()),
             worktree_version: local.as_ref().and_then(|l| l.worktree_version.clone()),
             refs_version: local.as_ref().and_then(|l| l.refs_version.clone()),
             excludes: custom_excludes.to_vec(),
@@ -462,6 +477,7 @@ fn copy_local_source_files(
     dest_dir: &Path,
     exclude_patterns: &[Pattern],
     verify_dirty: bool,
+    verify_all: bool,
 ) -> Result<CopyStats, String> {
     let output = create_silent_command("git")
         .current_dir(src_dir)
@@ -543,8 +559,7 @@ fn copy_local_source_files(
         }
         stats.checked += 1;
         if should_copy_file(&full_src, &full_dest)
-            || (verify_dirty
-                && dirty
+            || ((verify_all || (verify_dirty && dirty))
                 && !same_file_contents(&full_src, &full_dest).unwrap_or(false))
         {
             match copy_file_safely(&full_src, &full_dest) {
@@ -778,7 +793,7 @@ pub fn resolve_custom_target_dest_root(
     None
 }
 
-fn valid_file_name(name: &str) -> bool {
+pub(crate) fn valid_file_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
@@ -1481,7 +1496,7 @@ mod tests {
         let first = perform_backup_single(&repo, dest_str, &[], None, &mut state);
         assert!(first.success, "{}", first.message);
         assert!(first.bundle_created);
-        let (copy, bundle) = output_paths(&repo, &dest);
+        let (copy, bundle) = output_paths(&repo, &dest, state.get(&repo.id)).unwrap();
         git(&["bundle", "verify", bundle.to_str().unwrap()]);
         let old = current(&state);
         assert!(!old.needs_backup);
@@ -1505,6 +1520,110 @@ mod tests {
         assert!(current(&state).needs_backup);
         assert!(perform_backup_single(&old, dest_str, &[], None, &mut state).bundle_created);
         git(&["bundle", "verify", bundle.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn relocated_repository_keeps_its_files_and_bundle_after_restart() {
+        use crate::matcher::match_repositories;
+        use crate::models::BackupChoice;
+        use crate::repo_storage::{available_backups, recorded_folder};
+
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("BookWeave");
+        let moved = temp.path().join("renamed");
+        let dest = temp.path().join("backup");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let git = |path: &Path, args: &[&str]| {
+            let output = create_silent_command("git")
+                .current_dir(path)
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&old, &["init", "-q"]);
+        git(
+            &old,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:books/bookweave.git",
+            ],
+        );
+        fs::write(old.join("book.txt"), b"one").unwrap();
+        git(&old, &["add", "."]);
+        git(&old, &["commit", "-qm", "first"]);
+        let dest_str = dest.to_str().unwrap();
+        let current = |path: &Path, state: &BackupStateMap| {
+            match_repositories(
+                &[],
+                &[inspect_git_repository(path).unwrap()],
+                state,
+                Some(dest_str),
+            )
+            .pop()
+            .unwrap()
+        };
+        let mut state = BackupStateMap::new();
+        let original = current(&old, &state);
+        assert!(perform_backup_single(&original, dest_str, &[], None, &mut state).success);
+        let folder = recorded_folder(&state[&original.id]).unwrap().to_owned();
+        let (copy, bundle) = output_paths(&original, &dest, state.get(&original.id)).unwrap();
+        state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::rename(&old, &moved).unwrap();
+        fs::write(moved.join("book.txt"), b"two").unwrap();
+        git(&moved, &["commit", "-qam", "second"]);
+        // Copies from another PC can have identical sizes and preserved timestamps.
+        let stamp = FileTime::from_unix_time(1_750_000_000, 500_000_000);
+        set_file_mtime(copy.join("book.txt"), stamp).unwrap();
+        set_file_mtime(moved.join("book.txt"), stamp).unwrap();
+        let local = inspect_git_repository(&moved).unwrap();
+        let repo = current(&moved, &state);
+        let options = available_backups(&state, &[local]);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].suggested_for, vec![repo.id.clone()]);
+        assert!(bind_backup(&repo, &mut state, &options, None).is_err());
+        assert!(state.contains_key(&original.id));
+        bind_backup(
+            &repo,
+            &mut state,
+            &options,
+            Some(&BackupChoice::Existing {
+                folder: folder.clone(),
+                state_key: original.id.clone(),
+            }),
+        )
+        .unwrap();
+        assert!(!state.contains_key(&original.id));
+        assert!(current(&moved, &state).needs_backup);
+        let result = perform_backup_single(&repo, dest_str, &[], None, &mut state);
+        assert!(
+            result.success && result.bundle_created,
+            "{}",
+            result.message
+        );
+        assert_eq!(fs::read(copy.join("book.txt")).unwrap(), b"two");
+        git(&moved, &["bundle", "verify", bundle.to_str().unwrap()]);
+        assert_eq!(fs::read_dir(dest.join("Repositories")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dest.join("GitMirror")).unwrap().count(), 1);
+        let repo = current(&moved, &state);
+        assert_eq!(repo.backup_folder.as_ref(), Some(&folder));
+        assert!(!repo.needs_backup);
+        assert!(perform_backup_single(&repo, dest_str, &[], None, &mut state).skipped);
     }
 
     #[test]
