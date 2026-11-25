@@ -374,41 +374,39 @@
     <div class="repo-table-container geek-panel">
       <table class="repo-table">
         <colgroup>
-          <col class="select-col"/><col class="status-col"/><col class="type-col"/>
-          <col class="name-col"/><col class="source-col"/><col/><col class="detail-col"/>
-          <col class="date-col"/><col class="actions-col"/>
+          <col class="col-select"/><col class="col-status"/><col class="col-type"/>
+          <col class="col-name"/><col class="col-source"/><col class="col-path"/><col class="col-details"/>
+          <col class="col-backup"/><col class="col-actions"/>
         </colgroup>
         <thead>
           <tr>
-            <th class="select-header">
-              <label>
+            <th class="col-select">
               <input 
                 type="checkbox" 
                 checked={allFilteredSelected}
                 class="header-checkbox"
                 on:change={toggleSelectAllFiltered}
                 title="表示中の全選択 / 解除"
+                aria-label="表示中の全選択 / 解除"
               />
-              <span class="select-label">表示中を全選択</span>
-              </label>
             </th>
-            <th class="clickable-header" on:click={() => toggleSort('needs-backup')}>
-              <span>同期ステータス</span>
+            <th class="col-status clickable-header" title="同期ステータス" on:click={() => toggleSort('needs-backup')}>
+              <span>同期状態</span>
               {#if sortBy === 'needs-backup'}<span class="sort-arrow">▼</span>{/if}
             </th>
-            <th>種別 / Git 状態</th>
-            <th class="clickable-header" on:click={() => toggleSort('name-asc')}>
+            <th class="col-type" title="種別 / Git の状態">種別 / Git</th>
+            <th class="col-name clickable-header" title="対象名" on:click={() => toggleSort('name-asc')}>
               <span>対象名</span>
               {#if sortBy === 'name-asc'}<span class="sort-arrow">▲</span>{:else if sortBy === 'name-desc'}<span class="sort-arrow">▼</span>{/if}
             </th>
-            <th>カテゴリ / ソース</th>
-            <th>パス</th>
-            <th>詳細 / SHA</th>
-            <th class="clickable-header" on:click={() => toggleSort('backup-desc')}>
-              <span>最終バックアップ</span>
+            <th class="col-source" title="カテゴリ / ソース">分類</th>
+            <th class="col-path" title="コピー元のパス">パス</th>
+            <th class="col-details" title="ファイル詳細 / コミット SHA">詳細 / SHA</th>
+            <th class="col-backup clickable-header" title="最終バックアップ" on:click={() => toggleSort('backup-desc')}>
+              <span>最終保存</span>
               {#if sortBy === 'backup-desc'}<span class="sort-arrow">▼</span>{:else if sortBy === 'backup-asc'}<span class="sort-arrow">▲</span>{/if}
             </th>
-            <th style="text-align: right;">操作</th>
+            <th class="col-actions">操作</th>
           </tr>
         </thead>
         <tbody>

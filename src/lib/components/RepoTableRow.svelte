@@ -34,13 +34,15 @@
 
   function getSyncBadge(status: string) {
     switch (status) {
-      case 'Clean': return { text: '同期済み', class: 'badge-clean' };
-      case 'Modified': return { text: '要バックアップ', class: 'badge-backup-needed' };
-      case 'Untracked': return { text: '要バックアップ', class: 'badge-backup-needed' };
-      case 'RemoteOnly': return { text: '同期済み', class: 'badge-clean' };
-      case 'LocalOnly': return { text: '同期済み', class: 'badge-clean' };
-      case 'BackupNeeded': return { text: '要バックアップ', class: 'badge-backup-needed' };
-      case 'UpToDate': return { text: '同期済み', class: 'badge-clean' };
+      case 'Clean':
+      case 'RemoteOnly':
+      case 'LocalOnly':
+      case 'UpToDate':
+        return { text: '同期済み', class: 'badge-clean' };
+      case 'Modified':
+      case 'Untracked':
+      case 'BackupNeeded':
+        return { text: '要保存', title: '要バックアップ', class: 'badge-backup-needed' };
       case 'Offline': return { text: 'ドライブ非接続', class: 'badge-untracked' };
       default: return { text: status, class: 'badge-clean' };
     }
@@ -60,6 +62,16 @@
 
   $: syncBadge = getSyncBadge(repo.status);
   $: gitBadge = getGitBadge(repo.localGitStatus);
+  $: statusTitle = isCurrentProcessing ? (activeStep || 'バックアップ中') : (syncBadge.title ?? syncBadge.text);
+  $: sourceLabel = repo.source === 'Both' ? 'ローカル / GitHub' : repo.source === 'Local' ? 'ローカル' : 'GitHub';
+  $: savedAt = repo.lastBackup ? new Date(repo.lastBackup).toLocaleString('ja-JP') : '未保存';
+  $: nameTitle = [
+    repo.owner ? `${repo.owner}/${repo.name}` : repo.name,
+    repo.localPath,
+    [sourceLabel, gitBadge?.text, repo.isPrivate && '非公開', repo.isFork && 'フォーク', repo.isArchived && 'アーカイブ'].filter(Boolean).join(' · '),
+    repo.headSha && `SHA　${repo.headSha}`,
+    `最終保存　${savedAt}`
+  ].filter(Boolean).join('\n');
 </script>
 
 <tr class="repo-row" class:needs-backup={repo.needsBackup} class:processing={isCurrentProcessing} class:selected>
@@ -73,26 +85,26 @@
     />
   </td>
 
-  <td class="col-status" data-label="同期ステータス">
+  <td class="col-status" title={statusTitle}>
     {#if isCurrentProcessing}
-      <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
+      <span class="badge badge-processing">
         <RefreshCw size={10} class="spin" />
         保存中
       </span>
     {:else}
-      <span class="badge {syncBadge.class}">{syncBadge.text}</span>
+      <span class="badge {syncBadge.class}"><span class="cell-text">{syncBadge.text}</span></span>
     {/if}
   </td>
 
-  <td class="col-git-status" data-label="Git の状態">
+  <td class="col-type" title={gitBadge?.text}>
     {#if gitBadge && repo.localPath}
-      <span class="badge {gitBadge.class}">{gitBadge.text}</span>
+      <span class="badge {gitBadge.class}"><span class="cell-text">{gitBadge.text}</span></span>
     {:else}
       <span class="text-dim">-</span>
     {/if}
   </td>
 
-  <td class="col-name" title={repo.owner ? repo.name + ' / ' + repo.owner : repo.name}>
+  <td class="col-name" title={nameTitle}>
     <div class="repo-name-box">
       <span class="repo-name">{repo.name}</span>
       {#if repo.owner}
@@ -107,17 +119,17 @@
     </div>
   </td>
 
-  <td class="col-source" data-label="ソース">
+  <td class="col-source" title={sourceLabel}>
     {#if repo.source === 'Local'}
-      <span class="source-pill" title="ローカル環境のみ"><HardDrive size={10} /> ローカル</span>
+      <span class="source-pill"><HardDrive size={10} /><span class="cell-text">ローカル</span></span>
     {:else if repo.source === 'GitHub'}
-      <span class="source-pill" title="GitHubのみ"><Cloud size={10} /> GitHub</span>
+      <span class="source-pill"><Cloud size={10} /><span class="cell-text">GitHub</span></span>
     {:else}
-      <span class="source-pill synced" title="ローカル & GitHub連携済み"><HardDrive size={10} /><Cloud size={10} /> 連携済み</span>
+      <span class="source-pill synced"><HardDrive size={10} /><Cloud size={10} /><span class="cell-text">連携済み</span></span>
     {/if}
   </td>
 
-  <td class="col-path" data-label="パス" title={repo.localPath || ''}>
+  <td class="col-path" title={repo.localPath || ''}>
     {#if repo.localPath}
       <span class="path-text">{repo.localPath}</span>
     {:else}
@@ -125,18 +137,18 @@
     {/if}
   </td>
 
-  <td class="col-sha" data-label="SHA" title={repo.headSha}>
+  <td class="col-details" title={repo.headSha}>
     {#if repo.headSha}
-      <span class="sha-tag"><GitBranch size={10} /> {repo.headSha.slice(0, 7)}</span>
+      <span class="sha-tag"><GitBranch size={10} /><span class="cell-text">{repo.headSha.slice(0, 7)}</span></span>
     {:else}
       <span class="text-dim">-</span>
     {/if}
   </td>
 
-  <td class="col-backup" data-label="最終バックアップ">
+  <td class="col-backup" title={savedAt}>
     <span class="date-text">
       {#if repo.lastBackup}
-        <Clock size={10} /> {new Date(repo.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+        <Clock size={10} /><span class="cell-text">{new Date(repo.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
       {:else}
         未保存
       {/if}
@@ -146,7 +158,7 @@
   <td class="col-actions">
     <div class="action-buttons">
       {#if repo.localPath}
-        <button class="btn btn-secondary btn-xs" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} title="ローカル作業フォルダを開く">
+        <button class="btn btn-secondary btn-xs" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} aria-label="作業フォルダを開く" title={`作業フォルダを開く\n${repo.localPath}`}>
           <Folder size={11} />
           <span>開く</span>
         </button>
@@ -157,6 +169,7 @@
           class="btn btn-secondary btn-xs" 
           on:click={() => repo.backupPath && onOpenBackupExplorer && onOpenBackupExplorer(repo.backupPath)}
           disabled={!isDriveConnected}
+          aria-label="バックアップ保存先を開く"
           title={!isDriveConnected ? "保存先ドライブが未接続です" : `バックアップ保存先を開く: ${repo.backupPath}`}
         >
           <HardDrive size={11} />
@@ -165,20 +178,21 @@
       {/if}
 
       {#if canLink}
-        <button class="btn btn-secondary btn-xs" on:click={() => onLinkBackup(repo)} disabled={isBackingUp || !isDriveConnected} title="既存のバックアップを引き継ぐ">
+        <button class="btn btn-secondary btn-xs" on:click={() => onLinkBackup(repo)} disabled={isBackingUp || !isDriveConnected} aria-label="既存のバックアップを引き継ぐ" title="既存のバックアップを引き継ぐ">
           <Link2 size={12} /><span>引き継ぐ</span>
         </button>
       {/if}
 
       {#if githubUrl}
-        <button class="btn btn-secondary btn-xs" on:click={() => githubUrl && openGithubUrl(githubUrl)} title="GitHubを開く">
+        <button class="btn btn-secondary btn-xs" on:click={() => githubUrl && openGithubUrl(githubUrl)} aria-label="GitHubを開く" title="GitHubを開く">
           <ExternalLink size={11} />
           <span>GitHub</span>
         </button>
       {/if}
 
       <button 
-        class="btn btn-xs {repo.needsBackup ? 'btn-accent' : 'btn-secondary'}"
+        class="btn btn-xs save-action {repo.needsBackup ? 'btn-accent' : 'btn-secondary'}"
+        aria-label="バックアップ"
         on:click={() => onBackup(repo)}
         disabled={isBackingUp || !isDriveConnected}
         title={!isDriveConnected ? "保存先ドライブが未接続です" : (repo.needsBackup ? "バックアップ実行" : "最新状態（クリックで再バックアップ確認）")}
@@ -197,12 +211,6 @@
 
   .repo-row.selected {
     background: rgba(59, 130, 246, 0.08);
-  }
-
-  .col-select {
-    width: 32px;
-    text-align: center;
-    padding: 6px 8px;
   }
 
   .row-checkbox {
@@ -285,22 +293,9 @@
     white-space: nowrap;
   }
 
-  .action-buttons {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    justify-content: flex-end;
-    white-space: nowrap;
-    flex-wrap: wrap;
-  }
-
   .repo-row.processing {
     background: rgba(56, 189, 248, 0.08);
   }
 
-  .btn-xs {
-    padding: 2px 6px;
-    font-size: 0.7rem;
-  }
 </style>
 

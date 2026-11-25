@@ -673,9 +673,7 @@
   }
 
   .workspace-inner {
-    max-width: 1540px;
-    padding: 20px clamp(20px, 3vw, 52px) 38px;
-    margin: 0 auto;
+    padding: 20px clamp(8px, 1vw, 16px) 38px;
   }
 
   @media (max-width: 960px) {
@@ -686,7 +684,7 @@
 
   @media (max-width: 580px) {
     .workspace-inner {
-      padding: 12px;
+      padding: 12px 8px;
     }
 
     .app-layout {

@@ -29,6 +29,9 @@
   export let activeStep: string | null = null;
 
   $: isCurrentProcessing = activeId === target.id;
+  $: statusTitle = isCurrentProcessing ? (activeStep || 'バックアップ中')
+    : !target.enabled ? '無効'
+    : target.needsBackup ? '要差分保存' : '同期済み';
 
   function formatBytes(bytes: number): string {
     if (bytes === 0) return '0 B';
@@ -58,6 +61,21 @@
       default: return cat;
     }
   }
+
+  $: fileCount = target.sourcePaths?.length ?? 0;
+  $: typeLabel = target.isDirectory ? 'フォルダ' : fileCount > 1 ? `ファイル (${fileCount})` : 'ファイル';
+  $: statsLabel = target.isDirectory
+    ? (target.lastTotalFiles > 0 ? `${target.lastTotalFiles}件 (${formatBytes(target.lastBytesCopied)})` : '-')
+    : (fileCount > 1 ? `${fileCount}ファイル` : '単一ファイル');
+  $: paths = target.sourcePaths?.length ? target.sourcePaths.join('\n') : target.path;
+  $: categoryLabel = getCategoryLabel(target.category);
+  $: savedAt = target.lastBackup ? new Date(target.lastBackup).toLocaleString('ja-JP') : '未保存';
+  $: nameTitle = [
+    target.name, target.description, paths,
+    [typeLabel, categoryLabel, statsLabel].join(' · '),
+    target.customDestination && `個別保存先　${target.customDestination}`,
+    `最終保存　${savedAt}`
+  ].filter(Boolean).join('\n');
 </script>
 
 <tr 
@@ -77,34 +95,35 @@
     />
   </td>
 
-  <td class="col-status" data-label="同期ステータス">
+  <td class="col-status" title={statusTitle}>
     {#if isCurrentProcessing}
-      <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
+      <span class="badge badge-processing">
         <RefreshCw size={10} class="spin" />
         保存中
       </span>
     {:else if !target.enabled}
       <span class="badge badge-disabled">無効</span>
     {:else if target.needsBackup}
-      <span class="badge badge-backup-needed">要差分保存</span>
+      <span class="badge badge-backup-needed">要保存</span>
     {:else}
       <span class="badge badge-clean">同期済み</span>
     {/if}
   </td>
 
-  <td class="col-type" data-label="種別">
+  <td class="col-type" title={typeLabel}>
     <span class="type-pill">
       {#if target.isDirectory}
-        <Folder size={11} class="type-icon folder" /> フォルダ
-      {:else if target.sourcePaths && target.sourcePaths.length > 1}
-        <Files size={11} class="type-icon file" /> ファイル ({target.sourcePaths.length})
+        <Folder size={11} class="type-icon folder" />
+      {:else if fileCount > 1}
+        <Files size={11} class="type-icon file" />
       {:else}
-        <File size={11} class="type-icon file" /> ファイル
+        <File size={11} class="type-icon file" />
       {/if}
+      <span class="cell-text">{typeLabel}</span>
     </span>
   </td>
 
-  <td class="col-name" title={target.name}>
+  <td class="col-name" title={nameTitle}>
     <div class="target-name-box">
       <span class="target-name">{target.name}</span>
       {#if target.description}
@@ -113,10 +132,10 @@
     </div>
   </td>
 
-  <td class="col-category" data-label="カテゴリ" title={getCategoryLabel(target.category)}>
+  <td class="col-source" title={categoryLabel}>
     <span class="category-pill {getCategoryColor(target.category)}">
       <Tag size={9} />
-      <span>{getCategoryLabel(target.category)}</span>
+      <span class="cell-text">{categoryLabel}</span>
     </span>
     {#if target.customDestination}
       <span class="badge-custom-dest-tag" title={`個別保存先: ${target.customDestination}`}>
@@ -125,7 +144,7 @@
     {/if}
   </td>
 
-  <td class="col-path" data-label="パス" title={target.sourcePaths && target.sourcePaths.length > 1 ? target.sourcePaths.join('\n') : target.path}>
+  <td class="col-path" title={paths}>
     {#if target.sourcePaths && target.sourcePaths.length > 1}
       <span class="path-text">{target.sourcePaths[0]} 外 {target.sourcePaths.length - 1}件</span>
     {:else}
@@ -133,20 +152,23 @@
     {/if}
   </td>
 
-  <td class="col-stats" data-label="詳細">
-    {#if target.isDirectory}
-      <span class="stat-tag"><Database size={10} /> {target.lastTotalFiles > 0 ? `${target.lastTotalFiles}件 (${formatBytes(target.lastBytesCopied)})` : '-'}</span>
-    {:else if target.sourcePaths && target.sourcePaths.length > 1}
-      <span class="stat-tag"><Files size={10} /> {target.sourcePaths.length}ファイル</span>
-    {:else}
-      <span class="stat-tag"><File size={10} /> 単一ファイル</span>
-    {/if}
+  <td class="col-details" title={statsLabel}>
+    <span class="stat-tag">
+      {#if target.isDirectory}
+        <Database size={10} />
+      {:else if fileCount > 1}
+        <Files size={10} />
+      {:else}
+        <File size={10} />
+      {/if}
+      <span class="cell-text">{statsLabel}</span>
+    </span>
   </td>
 
-  <td class="col-backup" data-label="最終バックアップ">
+  <td class="col-backup" title={savedAt}>
     <span class="date-text">
       {#if target.lastBackup}
-        <Clock size={10} /> {new Date(target.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+        <Clock size={10} /><span class="cell-text">{new Date(target.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
       {:else}
         未保存
       {/if}
@@ -158,6 +180,7 @@
       <button 
         class="btn-icon-sub" 
         on:click={() => onEdit(target)} 
+        aria-label="編集"
         title="編集"
       >
         <Edit2 size={11} />
@@ -166,12 +189,13 @@
       <button 
         class="btn-icon-sub danger" 
         on:click={() => onDelete(target)} 
+        aria-label="削除"
         title="削除"
       >
         <Trash2 size={11} />
       </button>
 
-      <button class="btn btn-secondary btn-xs" on:click={() => onOpenExplorer(target.path)} title="元のフォルダ/ファイルを開く">
+      <button class="btn btn-secondary btn-xs" on:click={() => onOpenExplorer(target.path)} aria-label="元のフォルダ・ファイルを開く" title={`元のフォルダ・ファイルを開く\n${target.path}`}>
         <FolderOpen size={11} />
         <span>開く</span>
       </button>
@@ -184,6 +208,7 @@
             if (p && onOpenBackupExplorer) onOpenBackupExplorer(p);
           }}
           title={`バックアップ先を開く: ${target.backupPath || target.customDestination}`}
+          aria-label="バックアップ先を開く"
         >
           <HardDrive size={11} />
           <span>保存先</span>
@@ -191,7 +216,8 @@
       {/if}
 
       <button 
-        class="btn btn-xs {target.needsBackup ? 'btn-accent' : 'btn-secondary'}"
+        class="btn btn-xs save-action {target.needsBackup ? 'btn-accent' : 'btn-secondary'}"
+        aria-label="差分保存"
         on:click={() => onBackup(target)}
         disabled={isBackingUp || (!target.customDestination && !isDriveConnected)}
         title={(!target.customDestination && !isDriveConnected) ? "共通保存先ドライブが未接続です" : (target.needsBackup ? "差分バックアップを実行" : "最新状態（クリックで再差分検査）")}
@@ -214,12 +240,6 @@
 
   .target-row.disabled {
     opacity: 0.55;
-  }
-
-  .col-select {
-    width: 32px;
-    text-align: center;
-    padding: 6px 8px;
   }
 
   .row-checkbox {
@@ -341,13 +361,6 @@
     gap: 3px;
   }
 
-  .action-buttons {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    justify-content: flex-end;
-  }
-
   .btn-icon-sub {
     background: transparent;
     border: 1px solid transparent;
@@ -379,8 +392,4 @@
     border: 1px solid rgba(100, 116, 139, 0.3);
   }
 
-  .btn-xs {
-    padding: 2px 6px;
-    font-size: 0.7rem;
-  }
 </style>

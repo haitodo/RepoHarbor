@@ -257,16 +257,23 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
   text-align: left;
 }
 
-.repo-table .select-col { width: 32px; }
-.repo-table .status-col { width: 6.75rem; }
-.repo-table .type-col, .repo-table .detail-col { width: 8%; }
-.repo-table .source-col { width: 10%; }
-.repo-table .name-col { width: 17%; }
-.repo-table .date-col { width: 7rem; }
-.repo-table .actions-col { width: 15.5rem; }
-.repo-table .select-header { text-align: center; }
-.repo-table .select-header label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
-.repo-table .select-label { display: none; }
+/* The target name takes the remaining width. Paths and details get a smaller share. */
+.repo-table col.col-select { width: 26px; }
+.repo-table col.col-status { width: 5.5rem; }
+.repo-table col.col-type { width: 8%; }
+.repo-table col.col-source { width: 9%; }
+.repo-table col.col-path { width: 8%; }
+.repo-table col.col-details { width: 7%; }
+.repo-table col.col-backup { width: 6.7rem; }
+.repo-table col.col-actions { width: 22rem; }
+.repo-table .col-select { text-align: center; }
+.repo-table th.col-actions { text-align: right; }
+
+.repo-table th, .repo-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .repo-table th {
   position: sticky;
@@ -275,9 +282,8 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
   background: var(--bg-surface-elevated);
   color: var(--text-dim);
   font-weight: 600;
-  padding: 8px 6px;
+  padding: 7px 4px;
   box-shadow: inset 0 -1px 0 var(--border-color);
-  overflow-wrap: anywhere;
   user-select: none;
 }
 
@@ -290,58 +296,78 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
 }
 
 .repo-table td {
-  padding: 6px;
+  padding: 3px 4px;
+  height: 32px;
   border-bottom: 1px solid var(--border-color);
   vertical-align: middle;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.repo-table .col-type, .repo-table .col-git-status .badge, .repo-table .col-stats { white-space: normal; }
-.repo-table .action-buttons, .repo-table .repo-name-box, .repo-table .target-name-box { flex-wrap: wrap; }
-.repo-table .repo-name, .repo-table .target-name, .repo-table .target-desc, .repo-table .repo-owner,
-.repo-table .category-pill span {
+.repo-table td > span { max-width: 100%; vertical-align: middle; }
+.repo-table .cell-text, .repo-table .repo-name, .repo-table .target-name,
+.repo-table .target-desc, .repo-table .repo-owner {
+  min-width: 0;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.repo-table .category-pill { max-width: 100%; }
+.repo-table .repo-owner, .repo-table .target-desc { max-width: 32%; }
+.repo-table .action-buttons {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  flex-wrap: nowrap;
+}
+.repo-table .action-buttons button {
+  flex: none;
+  height: 24px;
+  justify-content: center;
+  gap: 3px;
+  padding: 0 5px;
+  font-size: 0.7rem;
+}
+.repo-table .action-buttons button:focus-visible { outline-offset: -2px; }
 
-@container library (max-width: 1150px) {
-  .repo-table .actions-col { width: 9rem; }
-  .repo-table .action-buttons .btn { padding: 4px; min-width: 22px; }
-  .repo-table .action-buttons .btn span {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    clip-path: inset(50%);
-    overflow: hidden;
-  }
+@container library (min-width: 1600px) {
+  .repo-table col.col-type, .repo-table col.col-path { width: 8rem; }
+  .repo-table col.col-source { width: 9rem; }
+  .repo-table col.col-details { width: 7rem; }
+}
+@container library (max-width: 1300px) {
+  .repo-table col.col-actions { width: 13rem; }
+  .repo-table .action-buttons button:not(.save-action) { width: 24px; padding: 0; }
+  .repo-table .action-buttons button:not(.save-action) span { display: none; }
 }
 
+/* Hidden fields are also available in the target name's tooltip. */
+@container library (max-width: 860px) {
+  .repo-table .col-path { display: none; }
+}
 @container library (max-width: 760px) {
-  .repo-table, .repo-table thead, .repo-table tbody { display: block; }
-  .repo-table colgroup, .repo-table th:not(:first-child) { display: none; }
-  .repo-table thead tr { display: block; }
-  .repo-table .select-header { display: block; text-align: left; padding: 8px 12px; border-radius: var(--radius-md) var(--radius-md) 0 0; }
-  .repo-table .select-label { display: inline; }
-  .repo-table tbody tr {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-items: start;
-    gap: 6px 12px;
-    padding: 12px;
-    border-bottom: 1px solid var(--border-color);
-  }
-  .repo-table tbody tr:last-child { border-bottom: 0; }
-  .repo-table tbody td { display: block; min-width: 0; padding: 0; border: 0; }
-  .repo-table td.col-name { grid-area: 1 / 1 / 2 / -1; margin-right: 24px; }
-  .repo-table td.col-select { grid-area: 1 / 2; justify-self: end; width: auto; }
-  .repo-table .col-path, .repo-table .col-actions { grid-column: 1 / -1; }
-  .repo-table td[data-label]::before { content: attr(data-label); display: block; color: var(--text-dim); font-size: 10px; }
-  .repo-table .col-backup { grid-column: 2; }
-  .repo-table .action-buttons .btn span { position: static; width: auto; height: auto; clip-path: none; }
+  .repo-table .col-details { display: none; }
+}
+@container library (max-width: 650px) {
+  .repo-table .col-type { display: none; }
+  .repo-table .repo-owner, .repo-table .target-desc, .repo-table .icons { display: none; }
+  .repo-table col.col-actions { width: 140px; }
+  .repo-table .action-buttons .save-action { width: 24px; padding: 0; }
+  .repo-table .action-buttons .save-action span { display: none; }
+}
+@container library (max-width: 540px) {
+  .repo-table .col-source { display: none; }
+}
+@container library (max-width: 430px) {
+  .repo-table .col-backup { display: none; }
+  .repo-table col.col-status { width: 4.5rem; }
+}
+@container library (max-width: 365px) {
+  .repo-table col.col-select { width: 21px; }
+  .repo-table col.col-status { width: 3.5rem; }
+  .repo-table col.col-actions { width: 116px; }
+  .repo-table .action-buttons { gap: 2px; }
+  .repo-table .action-buttons button:not(.save-action), .repo-table .action-buttons .save-action { width: 20px; }
+  .repo-table th, .repo-table td { padding-inline: 3px; }
+  .repo-table .badge { gap: 2px; padding-inline: 2px; }
 }
 
 .repo-table tr:last-child td {
