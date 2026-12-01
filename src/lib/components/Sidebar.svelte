@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Anchor, LayoutDashboard, GitBranch, Folders, History, Settings2, CloudDownload, CircleArrowUp, Monitor } from '@lucide/svelte';
+  import { LayoutDashboard, GitBranch, Folders, History, Settings2, CloudDownload, CircleArrowUp, Monitor } from '@lucide/svelte';
   import { version } from '../../../package.json';
   import type { LibraryView } from '#lib/types.ts';
 
@@ -22,7 +22,7 @@
 </script>
 
 <aside class="sidebar">
-  <div class="brand" title="RepoHarbor"><span class="brand-icon"><Anchor size={23} strokeWidth={2.2}/></span><strong>RepoHarbor</strong></div>
+  <div class="brand" title="RepoHarbor"><img class="brand-icon" src="/icon.png" alt="RepoHarbor" /><strong>RepoHarbor</strong></div>
   <nav aria-label="メインナビゲーション">
     <p class="group-label">ワークスペース</p>
     {#each links as item}
@@ -70,11 +70,10 @@
   .brand-icon {
     width: 37px;
     height: 37px;
-    border-radius: 12px;
-    display: grid;
-    place-items: center;
-    background: var(--lavender);
-    color: #2b203c;
+    border-radius: 10px;
+    display: block;
+    object-fit: contain;
+    flex-shrink: 0;
   }
 
   .group-label {
