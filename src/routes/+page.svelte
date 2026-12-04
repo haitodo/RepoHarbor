@@ -47,7 +47,7 @@
   $: neededRepos = matchedRepos.filter(r => r.needsBackup).length;
   $: neededCustoms = customTargets.filter(t => t.enabled && t.needsBackup);
   $: needed = neededRepos + neededCustoms.length;
-  $: needsGlobal = neededRepos > 0 || neededCustoms.some(t => !t.customDestination?.trim());
+  $: hasBackupSources = config.scanPaths.some(path => path.trim()) || matchedRepos.length > 0 || customTargets.some(t => t.enabled);
 
   function navigate(view: LibraryView) {
     activeTab = view;
@@ -59,7 +59,8 @@
   let searchQuery: string = '';
   let isScanningLocal: boolean = false;
   let isScanningGithub: boolean = false;
-  $: isScanning = isScanningLocal || isScanningGithub;
+  let isCheckingBackup = false;
+  $: isScanning = isScanningLocal || isScanningGithub || isCheckingBackup;
   let isBackingUp: boolean = false;
   let isDriveConnected: boolean = true;
   let isSettingsOpen: boolean = false;
@@ -116,7 +117,7 @@
     if (!await loadSettings()) return;
     await loadLocalCache();
 
-    const tasks: Promise<void>[] = [
+    const tasks: Promise<unknown>[] = [
       handleScanLocal(false),
       checkCustomTargetsStatus()
     ];
@@ -156,11 +157,13 @@
       const targets = await invoke<CustomBackupTarget[]>('check_custom_targets_status', {
         backupDest: config.backupDestination || ''
       });
-      if (request !== statusRequest) return;
+      if (request !== statusRequest) return false;
       customTargets = keepCompleted(targets, customTargets, targetRevisions, since, t => t.id);
       config = { ...config, customTargets };
+      return true;
     } catch (e) {
       console.error('カスタムターゲット変更確認エラー:', e);
+      return false;
     }
   }
 
@@ -208,22 +211,26 @@
     }
   }
 
-  async function handleScanLocal(refresh = true) {
-    if (isScanningLocal) return;
+  async function handleScanLocal(refresh = true, announce = true) {
+    if (isScanningLocal) return false;
     isScanningLocal = true;
     const since = resultRevision;
     try {
       const scanned = await invoke<LocalRepo[]>('scan_local', { paths: config.scanPaths });
       localRepos = keepCompleted(scanned, localRepos, localRevisions, since, r => r.path);
       if (refresh) await Promise.all([checkDriveConnected(), rematch(), checkCustomTargetsStatus()]);
-      const offlineCount = localRepos.filter(r => r.gitStatusSummary === 'Offline').length;
-      if (offlineCount > 0) {
-        showToast(`${localRepos.length} 件を検出（非接続ドライブの ${offlineCount} 件のキャッシュを維持）。`, 'info');
-      } else {
-        showToast(`${localRepos.length} 件のローカルリポジトリを検出しました。`, 'info');
+      if (announce) {
+        const offlineCount = localRepos.filter(r => r.gitStatusSummary === 'Offline').length;
+        if (offlineCount > 0) {
+          showToast(`${localRepos.length} 件を検出（非接続ドライブの ${offlineCount} 件のキャッシュを維持）。`, 'info');
+        } else {
+          showToast(`${localRepos.length} 件のローカルリポジトリを検出しました。`, 'info');
+        }
       }
+      return true;
     } catch (e) {
       showToast(`ローカル探査エラー: ${e}`, 'error');
+      return false;
     } finally {
       isScanningLocal = false;
     }
@@ -257,12 +264,14 @@
         backupDest: config.backupDestination,
         customExcludes: config.customExcludePatterns
       });
-      if (request !== matchRequest) return;
+      if (request !== matchRequest) return false;
       matchedRepos = keepCompleted(library.repos, matchedRepos, repoRevisions, since, r => r.id);
       const used = new Set(matchedRepos.filter(r => r.localGitStatus !== 'Offline').map(r => r.backupFolder));
       availableBackups = library.availableBackups.filter(b => !used.has(b.folder));
+      return true;
     } catch (e) {
       if (request === matchRequest) showToast(`リポジトリ照合エラー: ${e}`, 'error');
+      return false;
     }
   }
 
@@ -332,7 +341,7 @@
   }
 
   async function beginBackup(needsGlobal: boolean) {
-    if (isBackingUp) return false;
+    if (isBackingUp || isCheckingBackup) return false;
     if (needsGlobal && !config.backupDestination.trim()) {
       showToast('設定画面で共通バックアップ保存先を指定してください。', 'error');
       isSettingsOpen = true;
@@ -490,11 +499,32 @@
   }
 
   async function handleBackupAll() {
+    if (isScanningLocal || isScanningGithub || isCheckingBackup || isBackingUp) return;
+    isCheckingBackup = true;
+    try {
+      const [scanned, checkedTargets] = await Promise.all([
+        handleScanLocal(false, false),
+        checkCustomTargetsStatus(),
+        checkDriveConnected()
+      ]);
+      if (!scanned) return;
+      if (!checkedTargets) {
+        showToast('ファイル・フォルダの変更を確認できませんでした。', 'error');
+        return;
+      }
+      if (!await rematch()) return;
+    } finally {
+      isCheckingBackup = false;
+    }
     const targetRepos = matchedRepos.filter(r => r.needsBackup);
     const targetCustoms = customTargets.filter(t => t.enabled && t.needsBackup);
     const totalCount = targetRepos.length + targetCustoms.length;
 
     if (totalCount === 0) {
+      if (matchedRepos.length > 0 && !isDriveConnected) {
+        showToast(`保存先 (${config.backupDestination}) にアクセスできません。`, 'error');
+        return;
+      }
       showToast('バックアップが必要な対象はありません（全件最新）。', 'info');
       return;
     }
@@ -579,8 +609,8 @@
     onLogs={handleOpenLogs} onSettings={() => isSettingsOpen = true}/>
   <main class="workspace" bind:this={workspace}>
     <div class="workspace-inner">
-    <Header active={activeTab} repoCount={matchedRepos.length} fileCount={customTargets.length} {needed} {needsGlobal}
-      bind:searchQuery backupDestination={config.backupDestination} {isScanning} {isBackingUp} {isDriveConnected}
+    <Header active={activeTab} repoCount={matchedRepos.length} fileCount={customTargets.length} {needed} {hasBackupSources}
+      bind:searchQuery backupDestination={config.backupDestination} {isScanning} {isCheckingBackup} {isBackingUp} {isDriveConnected}
       onScanLocal={() => handleScanLocal()} onBackupAll={handleBackupAll} onOpenSettings={() => isSettingsOpen = true}
       onOpenExplorer={handleOpenExplorer} onAddFolder={handleAddFolder} onAddFile={handleAddFile} onNavigate={navigate}/>
 

@@ -11,7 +11,8 @@
   export let isDriveConnected: boolean;
   export let isBackingUp: boolean;
   export let isScanning: boolean;
-  export let needsGlobal: boolean;
+  export let hasBackupSources: boolean;
+  export let isCheckingBackup: boolean;
   export let onScanLocal: () => void;
   export let onBackupAll: () => void;
   export let onOpenSettings: () => void;
@@ -32,9 +33,9 @@
   </div>
   <div class="heading">
     <div><p class="date"><CalendarDays size={13}/>{today}</p><h1>{titles[active]}</h1></div>
-    <button class="btn btn-primary run" disabled={isScanning || isBackingUp || !needed || (needsGlobal && !isDriveConnected)} on:click={onBackupAll}
-      title={needsGlobal && !isDriveConnected ? '共通の保存先を接続してください' : '更新が必要な対象をバックアップ'}>
-      <Play size={15}/>{isBackingUp ? 'バックアップ中' : '一括バックアップ'}
+    <button class="btn btn-primary run" disabled={isScanning || isBackingUp || !hasBackupSources} on:click={onBackupAll}
+      title="最新の変更を確認し、必要な対象をバックアップ">
+      <Play size={15}/>{isBackingUp ? 'バックアップ中' : isCheckingBackup ? '変更を確認中' : '一括バックアップ'}
     </button>
   </div>
   {#if active === 'all'}

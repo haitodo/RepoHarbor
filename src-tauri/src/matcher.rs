@@ -1,3 +1,4 @@
+use crate::backup::check_local_source_needs_backup;
 use crate::models::{
     BackupStateEntry, BackupStateMap, GitHubRepo, LocalRepo, MatchedRepo, RepoSyncStatus,
     SourceType,
@@ -229,6 +230,14 @@ pub fn match_with_excludes(
         };
         if let Some(dest) = dest {
             repo.needs_backup |= state.is_none() || !outputs_exist(&repo, dest, state);
+            if let Some(local) =
+                local.filter(|l| !repo.needs_backup && l.git_status_summary != "Offline")
+            {
+                if let Some((source, _)) = output_paths(&repo, dest, state) {
+                    repo.needs_backup =
+                        check_local_source_needs_backup(Path::new(&local.path), &source, excludes);
+                }
+            }
             repo.backup_path = display_state
                 .and_then(|s| {
                     s.repo_dir

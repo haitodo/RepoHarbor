@@ -7,7 +7,7 @@ use crate::scanner::inspect_git_repository;
 use chrono::Local;
 use filetime::{set_file_mtime, FileTime};
 use glob::Pattern;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -327,13 +327,15 @@ where
 
             // 1. ローカルソースコードの差分コピー
             on_step("ソースファイルコピー中...");
-            let verify_all = previous.is_none_or(|s| s.worktree_version.is_none());
+            let verify_existing = previous.is_none_or(|entry| entry.worktree_version.is_none());
+            let verify_dirty =
+                !verify_existing && !unchanged && local.as_ref().is_some_and(|l| l.is_dirty);
             match copy_local_source_files(
                 local_path,
                 &repos_dir,
                 &compiled_patterns,
-                !unchanged,
-                verify_all,
+                verify_existing,
+                verify_dirty,
             ) {
                 Ok(stats) => {
                     result.source_files_copied = stats.copied;
@@ -476,43 +478,88 @@ fn copy_local_source_files(
     src_dir: &Path,
     dest_dir: &Path,
     exclude_patterns: &[Pattern],
+    verify_existing: bool,
     verify_dirty: bool,
-    verify_all: bool,
 ) -> Result<CopyStats, String> {
-    let output = create_silent_command("git")
-        .current_dir(src_dir)
-        .args([
-            "ls-files",
-            "-t",
-            "-z",
-            "--cached",
-            "--modified",
-            "--others",
-            "--exclude-standard",
-        ])
-        .output()
-        .map_err(|e| format!("git ls-files: {e}"))?;
+    let mut stats = CopyStats::default();
+    visit_local_source_files(
+        src_dir,
+        dest_dir,
+        exclude_patterns,
+        verify_dirty,
+        |src, meta, dest, dirty| {
+            stats.checked += 1;
+            if file_needs_copy(src, meta, dest, verify_existing || dirty) {
+                let bytes =
+                    copy_file_safely(src, dest).map_err(|e| format!("{}: {e}", src.display()))?;
+                stats.copied += 1;
+                stats.bytes += bytes;
+            } else {
+                stats.skipped += 1;
+            }
+            Ok(false)
+        },
+    )?;
+    Ok(stats)
+}
+
+pub(crate) fn check_local_source_needs_backup(
+    src: &Path,
+    dest: &Path,
+    excludes: &[String],
+) -> bool {
+    let Ok(patterns) = excludes
+        .iter()
+        .map(|p| Pattern::new(p))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return true;
+    };
+    if check_separate_directories(src, dest).is_err() {
+        return true;
+    }
+    visit_local_source_files(src, dest, &patterns, false, |src, meta, dest, _| {
+        Ok(file_needs_copy(src, meta, dest, false))
+    })
+    .unwrap_or(true)
+}
+
+fn visit_local_source_files(
+    src_dir: &Path,
+    dest_dir: &Path,
+    exclude_patterns: &[Pattern],
+    verify_dirty: bool,
+    mut visit: impl FnMut(&Path, &fs::Metadata, &Path, bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut cmd = create_silent_command("git");
+    cmd.current_dir(src_dir).args([
+        "ls-files",
+        "-t",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]);
+    if verify_dirty {
+        cmd.arg("--modified");
+    }
+    let output = cmd.output().map_err(|e| format!("git ls-files: {e}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
-    // A modified tracked path appears twice (cached and modified).
-    let mut files = std::collections::HashMap::<PathBuf, bool>::new();
+    let mut errors = Vec::new();
+    let root = dest_dir.canonicalize().map_err(|e| e.to_string())?;
+    let mut checked_dirs = HashSet::new();
+    // Git can list the same path as both cached and modified.
+    let mut files = HashMap::new();
     for record in output.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let (tag, rest) = record.split_first().unwrap();
         let raw = rest
             .strip_prefix(b" ")
             .ok_or("git ls-files の出力形式が不正です。")?;
-        let path = crate::scanner::git_path(raw)
-            .ok_or("Git のファイル名を読み取れません。")?
-            .to_path_buf();
-        *files.entry(path).or_default() |= matches!(tag, b'C' | b'?');
+        let rel_path = crate::scanner::git_path(raw).ok_or("Git のファイル名を読み取れません。")?;
+        *files.entry(rel_path).or_insert(false) |= verify_dirty && matches!(tag, b'C' | b'?');
     }
-
-    let mut stats = CopyStats::default();
-    let mut errors = Vec::new();
-
-    let root = dest_dir.canonicalize().map_err(|e| e.to_string())?;
-    let mut checked_dirs = HashSet::new();
     for (rel_path, dirty) in files {
         if rel_path.is_absolute()
             || rel_path
@@ -530,18 +577,18 @@ fn copy_local_source_files(
             continue;
         }
 
-        let full_src = src_dir.join(&rel_path);
-        let full_dest = dest_dir.join(&rel_path);
+        let full_src = src_dir.join(rel_path);
+        let full_dest = dest_dir.join(rel_path);
 
-        match fs::metadata(&full_src) {
+        let src_meta = match fs::metadata(&full_src) {
             Ok(meta) if !meta.is_file() => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // tracked deletion
             Err(e) => {
                 errors.push(format!("{}: {e}", full_src.display()));
                 continue;
             }
-            Ok(_) => {}
-        }
+            Ok(meta) => meta,
+        };
         let parent = full_dest
             .parent()
             .ok_or("保存先に親フォルダがありません。")?;
@@ -557,25 +604,15 @@ fn copy_local_source_files(
             }
             checked_dirs.insert(parent.to_owned());
         }
-        stats.checked += 1;
-        if should_copy_file(&full_src, &full_dest)
-            || ((verify_all || (verify_dirty && dirty))
-                && !same_file_contents(&full_src, &full_dest).unwrap_or(false))
-        {
-            match copy_file_safely(&full_src, &full_dest) {
-                Ok(bytes) => {
-                    stats.copied += 1;
-                    stats.bytes += bytes;
-                }
-                Err(e) => errors.push(format!("{}: {}", full_src.display(), e)),
-            }
-        } else {
-            stats.skipped += 1;
+        match visit(&full_src, &src_meta, &full_dest, dirty) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) => errors.push(e),
         }
     }
 
     if errors.is_empty() {
-        Ok(stats)
+        Ok(false)
     } else {
         Err(format!(
             "{} file(s) could not be copied: {}",
@@ -585,9 +622,18 @@ fn copy_local_source_files(
     }
 }
 
-/// 同サイズで時刻が近い場合は、粗いタイムスタンプによる丸めと実際の変更を区別する。
 pub fn should_copy_file(src: &Path, dest: &Path) -> bool {
-    let (Ok(src_meta), Ok(dest_meta)) = (src.metadata(), fs::symlink_metadata(dest)) else {
+    src.metadata()
+        .map_or(true, |meta| file_needs_copy(src, &meta, dest, false))
+}
+
+fn file_needs_copy(
+    src: &Path,
+    src_meta: &fs::Metadata,
+    dest: &Path,
+    verify_contents: bool,
+) -> bool {
+    let Ok(dest_meta) = fs::symlink_metadata(dest) else {
         return true;
     };
     if !src_meta.is_file() || !dest_meta.is_file() || src_meta.len() != dest_meta.len() {
@@ -596,13 +642,28 @@ pub fn should_copy_file(src: &Path, dest: &Path) -> bool {
     let (Ok(s), Ok(d)) = (src_meta.modified(), dest_meta.modified()) else {
         return true;
     };
+    let dest_nanos = FileTime::from_system_time(d).nanoseconds();
     if s == d {
-        // On a coarse filesystem even two different writes can have exactly the same timestamp.
-        return FileTime::from_system_time(s).nanoseconds() == 0
+        // Git の変更情報、引き継ぎ、秒単位の時刻では、メタデータの一致だけに頼らない。
+        return (verify_contents || dest_nanos == 0)
             && !same_file_contents(src, dest).unwrap_or(false);
     }
     let difference = s.duration_since(d).unwrap_or_else(|e| e.duration());
-    difference.as_secs() >= 2 || !same_file_contents(src, dest).unwrap_or(false)
+    if difference.as_secs() >= 2 {
+        return true;
+    }
+    // Subsecond digits bound how much rounding the destination could have applied.
+    // For example, a time ending in .123 can be rounded to milliseconds at most.
+    if dest_nanos != 0 {
+        let mut tick_ns = 1_000_000_000u32;
+        while !dest_nanos.is_multiple_of(tick_ns) {
+            tick_ns /= 10;
+        }
+        if difference >= std::time::Duration::from_nanos(u64::from(tick_ns)) {
+            return true;
+        }
+    }
+    !same_file_contents(src, dest).unwrap_or(false)
 }
 
 fn same_file_contents(src: &Path, dest: &Path) -> io::Result<bool> {
@@ -1092,7 +1153,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn test_differential_copy_and_zero_io_skip() {
+    fn test_differential_copy_skips_unchanged_files() {
         let temp_dir = std::env::temp_dir().join(format!(
             "repoharbor_test_{}",
             std::time::SystemTime::now()
@@ -1162,7 +1223,7 @@ mod tests {
         assert_eq!(res1.files_checked, 3);
         assert_eq!(res1.files_skipped, 0);
 
-        // 2. 変更なし状態での2回目バックアップ: 全件スキップ（I/Oゼロ）されること
+        // 2. 変更なし状態での2回目バックアップ: 全件スキップされること
         let res2 = perform_backup_custom_target_with_progress(
             &mut target,
             &backup_dest.to_string_lossy(),
@@ -1173,6 +1234,7 @@ mod tests {
         assert!(res2.success);
         assert!(res2.skipped);
         assert_eq!(res2.source_files_copied, 0);
+        assert_eq!(res2.bytes_transferred, 0);
         assert_eq!(res2.files_checked, 3);
         assert_eq!(res2.files_skipped, 3);
 
@@ -1376,6 +1438,10 @@ mod tests {
         let dest = temp.path().join("copy");
         fs::write(&src, b"abc").unwrap();
         fs::write(&dest, b"123").unwrap();
+        let precise = FileTime::from_unix_time(30, 123_456_700);
+        set_file_mtime(&src, precise).unwrap();
+        set_file_mtime(&dest, precise).unwrap();
+        assert!(!should_copy_file(&src, &dest));
         for (s, d) in [(30, 30), (30, 31), (31, 30), (10, 30)] {
             set_file_mtime(&src, FileTime::from_unix_time(s, 0)).unwrap();
             set_file_mtime(&dest, FileTime::from_unix_time(d, 0)).unwrap();
@@ -1383,6 +1449,12 @@ mod tests {
         }
         fs::write(&dest, b"abc").unwrap();
         set_file_mtime(&dest, FileTime::from_unix_time(11, 0)).unwrap();
+        assert!(!should_copy_file(&src, &dest));
+        set_file_mtime(&dest, precise).unwrap();
+        set_file_mtime(&src, FileTime::from_unix_time(30, 323_456_700)).unwrap();
+        assert!(should_copy_file(&src, &dest));
+        // Identical bytes on a destination that rounded .3234567 to .323.
+        set_file_mtime(&dest, FileTime::from_unix_time(30, 323_000_000)).unwrap();
         assert!(!should_copy_file(&src, &dest));
     }
 
@@ -1423,6 +1495,10 @@ mod tests {
         let src = temp.path().join("source");
         let dest = temp.path().join("backup");
         fs::create_dir_all(src.join("nested/empty")).unwrap();
+        let file = src.join("nested/file.txt");
+        let mtime = FileTime::from_unix_time(1_700_000_000, 123_456_700);
+        fs::write(&file, b"old").unwrap();
+        set_file_mtime(&file, mtime).unwrap();
         fs::create_dir_all(src.join("build")).unwrap();
         fs::write(src.join("build/ignored"), "ignored").unwrap();
         fs::create_dir(&dest).unwrap();
@@ -1439,6 +1515,42 @@ mod tests {
         let copy = resolve_custom_target_dest_root(&target, global).unwrap();
         assert!(copy.join("nested/empty").is_dir());
         assert!(!copy.join("build").exists());
+        assert!(!check_custom_target_needs_backup(
+            &target, global, &excludes
+        ));
+
+        fs::write(&file, b"new").unwrap();
+        let updated = FileTime::from_unix_time(1_700_000_000, 323_456_700);
+        set_file_mtime(&file, updated).unwrap();
+        assert!(check_custom_target_needs_backup(&target, global, &excludes));
+        let result = perform_backup_custom_target_with_progress(
+            &mut target,
+            global,
+            &excludes,
+            |_, _, _, _, _| {},
+        );
+        assert!(result.success, "{}", result.message);
+        assert_eq!(result.source_files_copied, 1);
+        assert_eq!(fs::read(copy.join("nested/file.txt")).unwrap(), b"new");
+        assert_eq!(
+            FileTime::from_last_modification_time(
+                &copy.join("nested/file.txt").metadata().unwrap()
+            ),
+            updated
+        );
+
+        fs::create_dir(src.join("nested/added")).unwrap();
+        assert!(check_custom_target_needs_backup(&target, global, &excludes));
+        let result = perform_backup_custom_target_with_progress(
+            &mut target,
+            global,
+            &excludes,
+            |_, _, _, _, _| {},
+        );
+        assert!(result.success, "{}", result.message);
+        assert!(!result.skipped);
+        assert_eq!(result.source_files_copied, 0);
+        assert!(copy.join("nested/added").is_dir());
         assert!(!check_custom_target_needs_backup(
             &target, global, &excludes
         ));
@@ -1500,7 +1612,24 @@ mod tests {
         git(&["bundle", "verify", bundle.to_str().unwrap()]);
         let old = current(&state);
         assert!(!old.needs_backup);
-        fs::write(src.join("資料.txt"), b"different").unwrap();
+        let file = src.join("資料.txt");
+        let mtime = FileTime::from_unix_time(1_700_000_000, 123_456_700);
+        // A timestamp-only change leaves Git clean but still needs to reach the copy.
+        set_file_mtime(&file, mtime).unwrap();
+        assert_eq!(
+            inspect_git_repository(&src).unwrap().worktree_version,
+            state[&old.id].worktree_version
+        );
+        assert!(current(&state).needs_backup);
+        let touched = perform_backup_single(&old, dest_str, &[], None, &mut state);
+        assert!(touched.success, "{}", touched.message);
+        assert_eq!(touched.source_files_copied, 1);
+        assert_eq!(
+            FileTime::from_last_modification_time(&copy.join("資料.txt").metadata().unwrap()),
+            mtime
+        );
+        fs::write(&file, b"different").unwrap();
+        set_file_mtime(&file, mtime).unwrap();
         fs::create_dir(src.join("sub")).unwrap();
         fs::write(src.join("sub/new file.txt"), b"new").unwrap();
         assert!(current(&state).needs_backup);
@@ -1512,6 +1641,16 @@ mod tests {
         assert!(!current(&state).needs_backup);
         let repeat = perform_backup_single(&old, dest_str, &[], None, &mut state);
         assert!(repeat.skipped);
+
+        fs::write(&file, b"revisions").unwrap();
+        set_file_mtime(&file, FileTime::from_unix_time(1_699_999_999, 123_456_700)).unwrap();
+        assert!(current(&state).needs_backup);
+        let result = perform_backup_single(&old, dest_str, &[], None, &mut state);
+        assert!(result.success, "{}", result.message);
+        assert_eq!(result.source_files_copied, 1);
+        assert_eq!(fs::read(copy.join("資料.txt")).unwrap(), b"revisions");
+        assert!(!current(&state).needs_backup);
+
         git(&["restore", "資料.txt"]);
         assert!(current(&state).needs_backup);
         git(&["tag", "v1"]);
