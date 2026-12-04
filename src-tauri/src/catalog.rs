@@ -38,13 +38,6 @@ fn normalized_key(rel: &Path) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn in_subtree(path: &str, root: &str) -> bool {
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
 fn path_eq(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy()
@@ -62,25 +55,52 @@ fn path_is_ancestor_or_eq(ancestor: &Path, target: &Path) -> bool {
 struct Stamp {
     size: u64,
     modified: (i64, u32),
+    #[serde(default)]
+    changed: Option<(i64, u32)>,
     identity: (u64, u64),
 }
 
 impl Stamp {
-    fn read(file: &File) -> io::Result<Option<Self>> {
-        let meta = file.metadata()?;
-        let time = FileTime::from_last_modification_time(&meta);
+    fn from_metadata(_file: &File, meta: &fs::Metadata) -> Option<Self> {
+        let time = FileTime::from_last_modification_time(meta);
         #[cfg(windows)]
-        let identity = crate::content_cache::file_identity(file);
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ino() != 0).then_some((meta.dev(), meta.ino()))
+        let (identity, changed) = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+            };
+            let mut info = FILE_BASIC_INFO::default();
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    _file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&raw mut info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                )
+            };
+            // Windows FILETIME counts 100 ns ticks since 1601.
+            let changed = (ok != 0 && info.ChangeTime > 0).then(|| {
+                (
+                    info.ChangeTime / 10_000_000 - 11_644_473_600,
+                    (info.ChangeTime % 10_000_000) as u32 * 100,
+                )
+            });
+            (crate::content_cache::file_identity(_file), changed)
         };
-        Ok(identity.map(|identity| Self {
+        #[cfg(unix)]
+        let (identity, changed) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                (meta.ino() != 0).then_some((meta.dev(), meta.ino())),
+                Some((meta.ctime(), meta.ctime_nsec() as u32)),
+            )
+        };
+        identity.map(|identity| Self {
             size: meta.len(),
             modified: (time.unix_seconds(), time.nanoseconds()),
+            changed,
             identity,
-        }))
+        })
     }
 }
 
@@ -160,7 +180,7 @@ impl Catalog {
             return Ok(None);
         };
         let saved = File::open(dest)?;
-        let Some(stamp) = Stamp::read(&saved)? else {
+        let Some(stamp) = Stamp::from_metadata(&saved, &saved.metadata()?) else {
             return Ok(None);
         };
         let known = self
@@ -200,11 +220,13 @@ impl Catalog {
     // metadata. It cannot republish the old digest for the new bytes.
     pub fn before_write(&self, dest: &Path, subtree: bool) -> io::Result<()> {
         let resolved = crate::backup::resolved_path(dest)?;
-        let lock_path = crate::state::destination_lock_path(&self.root);
         let conflicts = |managed: &Path| {
             path_eq(&resolved, managed) || (subtree && path_is_ancestor_or_eq(&resolved, managed))
         };
-        if conflicts(&self.path) || conflicts(&lock_path) {
+        if conflicts(&self.path)
+            || conflicts(&crate::state::destination_lock_path(&self.root))
+            || conflicts(&crate::state::backup_state_path(&self.root))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "保存先がアプリの管理ファイルと重なっています。",
@@ -214,12 +236,19 @@ impl Catalog {
             return Ok(());
         };
         let mut records = self.records.borrow_mut();
-        let affected = if subtree {
-            records.keys().any(|path| in_subtree(path, &key))
-        } else {
-            records.contains_key(&key)
-        };
-        if !affected {
+        // Descendants are contiguous in the ordered map. Siblings such as
+        // "docs-old" must survive invalidation of "docs".
+        let mut descendants = Vec::new();
+        if subtree {
+            let prefix = format!("{key}/");
+            descendants.extend(
+                records
+                    .range(prefix.clone()..)
+                    .take_while(|(path, _)| path.starts_with(&prefix))
+                    .map(|(path, _)| path.clone()),
+            );
+        }
+        if descendants.is_empty() && !records.contains_key(&key) {
             return Ok(());
         }
         if self.published.get() {
@@ -230,10 +259,9 @@ impl Catalog {
             }
             self.published.set(false);
         }
-        if subtree {
-            records.retain(|path, _| !in_subtree(path, &key));
-        } else {
-            records.remove(&key);
+        records.remove(&key);
+        for path in descendants {
+            records.remove(&path);
         }
         self.dirty.set(true);
         Ok(())
@@ -244,19 +272,18 @@ impl Catalog {
             return Ok(());
         };
         let file = File::open(dest)?;
-        let Some(stamp) = Stamp::read(&file)? else {
-            return Ok(());
-        };
+        let meta = file.metadata()?;
+        let time = FileTime::from_last_modification_time(&meta);
         // These copies already qualify for the ordinary subsecond timestamp
         // fast path. Building a digest would add an unnecessary destination read.
-        if stamp.modified.1 != 0
-            && fs::metadata(source).is_ok_and(|m| {
-                let t = FileTime::from_last_modification_time(&m);
-                (t.unix_seconds(), t.nanoseconds()) == stamp.modified
-            })
+        if time.nanoseconds() != 0
+            && fs::metadata(source).is_ok_and(|m| FileTime::from_last_modification_time(&m) == time)
         {
             return Ok(());
         }
+        let Some(stamp) = Stamp::from_metadata(&file, &meta) else {
+            return Ok(());
+        };
         self.remember(
             key,
             Record {

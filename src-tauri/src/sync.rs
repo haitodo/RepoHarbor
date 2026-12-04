@@ -182,19 +182,15 @@ pub fn has_changes(
     }
     let disk = destination_tree(destination)?;
     Ok(tree.len() != disk.len()
-        || tree.iter().any(|(path, entry)| match disk.get(path) {
-            Some(saved) if same_kind(entry, saved) => {
-                entry != saved
-                    && entry.needs_copy(
-                        Some(saved),
-                        &source.join(path),
-                        &destination.join(path),
-                        false,
-                        false,
-                        catalog,
-                    )
-            }
-            _ => true,
+        || tree.iter().any(|(path, entry)| {
+            entry.needs_copy(
+                disk.get(path),
+                &source.join(path),
+                &destination.join(path),
+                false,
+                false,
+                catalog,
+            )
         }))
 }
 

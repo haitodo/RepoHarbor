@@ -99,23 +99,10 @@ fn custom_output_paths(target: &CustomBackupTarget, backup_dest: &str) -> Vec<Pa
     if target.is_directory {
         return vec![directory];
     }
-    let sources = if target.source_paths.is_empty() {
-        std::slice::from_ref(&target.path)
-    } else {
-        &target.source_paths
-    };
-    sources
-        .iter()
-        .enumerate()
-        .filter_map(|(i, source)| {
-            let name = target
-                .source_names
-                .get(i)
-                .filter(|name| !name.trim().is_empty())
-                .map(|name| name.as_ref())
-                .or_else(|| Path::new(source).file_name())?;
-            Some(directory.join(name))
-        })
+    target
+        .source_files()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(_, name)| directory.join(name))
         .collect()
 }
 
@@ -853,19 +840,9 @@ pub fn get_files_info(paths: Vec<String>) -> Vec<FileInfo> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| p.clone());
-            if !path_obj.exists() {
-                return FileInfo {
-                    path: p,
-                    name,
-                    size: 0,
-                    exists: false,
-                    is_dir: false,
-                    last_modified: None,
-                };
-            }
-
-            let is_dir = path_obj.is_dir();
             let metadata = path_obj.metadata().ok();
+            let exists = metadata.is_some();
+            let is_dir = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
             let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
             let last_modified = metadata.and_then(|m| m.modified().ok()).map(|systime| {
                 let dt: chrono::DateTime<chrono::Local> = systime.into();
@@ -876,7 +853,7 @@ pub fn get_files_info(paths: Vec<String>) -> Vec<FileInfo> {
                 path: p,
                 name,
                 size,
-                exists: true,
+                exists,
                 is_dir,
                 last_modified,
             }
@@ -917,13 +894,7 @@ pub async fn check_custom_targets_status(
 
         for target in config.custom_targets.iter_mut().filter(|t| t.enabled) {
             target.backup_path = resolve_custom_target_dest_root(target, &backup_dest)
-                .map(|dest| {
-                    if target.is_directory || !target.source_paths.is_empty() {
-                        dest
-                    } else {
-                        dest.join(Path::new(&target.path).file_name().unwrap_or_default())
-                    }
-                })
+                .map(|dest| target.backup_item_path(dest))
                 .filter(|path| path.exists())
                 .map(|path| path.to_string_lossy().into_owned());
             target.needs_backup = custom_target_needs_backup(

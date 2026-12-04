@@ -26,7 +26,6 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
 pub fn get_config_path(app_handle: &tauri::AppHandle) -> PathBuf {
     use tauri::Manager;
     if let Ok(dir) = app_handle.path().app_config_dir() {
-        let _ = fs::create_dir_all(&dir);
         dir.join("config.json")
     } else {
         PathBuf::from("config.json")
@@ -76,6 +75,12 @@ pub fn save_settings(
 ) -> Result<AppConfig, String> {
     let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
     let current = load_config(app)?;
+    if current.custom_exclude_patterns != next.custom_exclude_patterns {
+        for pattern in &next.custom_exclude_patterns {
+            glob::Pattern::new(pattern)
+                .map_err(|e| format!("無効な除外パターン {pattern}: {e}"))?;
+        }
+    }
     next.repo_backup_policies
         .clone_from(&current.repo_backup_policies);
     next.retired_retention = match retention_change {
@@ -91,6 +96,10 @@ pub fn save_settings(
             .filter(|old| same_target(old, target))
         {
             copy_backup_status(old, target);
+        } else {
+            crate::backup::validate_target_settings(target)?;
+            target.needs_backup = true;
+            target.backup_path = None;
         }
     }
     save_config(app, &next)?;
@@ -127,18 +136,18 @@ pub fn save_target_result(
     else {
         return Ok(None);
     };
-    copy_backup_status(result, target);
-    let updated = target.clone();
-    save_config(app, &config)?;
+    let mut updated = target.clone();
+    copy_backup_status(result, &mut updated);
+    if *target != updated {
+        target.clone_from(&updated);
+        save_config(app, &config)?;
+    }
     Ok(Some(updated))
 }
 
 /// 設定ファイルを物理保存
 pub fn save_config(app_handle: &tauri::AppHandle, config: &AppConfig) -> Result<(), String> {
     let path = get_config_path(app_handle);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
 
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| format!("設定のシリアライズエラー: {}", e))?;
@@ -153,7 +162,6 @@ pub fn save_config(app_handle: &tauri::AppHandle, config: &AppConfig) -> Result<
 pub fn get_cache_path(app_handle: &tauri::AppHandle) -> PathBuf {
     use tauri::Manager;
     if let Ok(dir) = app_handle.path().app_config_dir() {
-        let _ = fs::create_dir_all(&dir);
         dir.join("local_cache.json")
     } else {
         PathBuf::from("local_cache.json")
@@ -163,22 +171,15 @@ pub fn get_cache_path(app_handle: &tauri::AppHandle) -> PathBuf {
 /// キャッシュファイルを読み込み
 pub fn load_local_cache(app_handle: &tauri::AppHandle) -> Vec<LocalRepo> {
     let path = get_cache_path(app_handle);
-    if path.exists() {
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(repos) = serde_json::from_str::<Vec<LocalRepo>>(&content) {
-                return repos;
-            }
-        }
-    }
-    Vec::new()
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 /// キャッシュファイルを物理保存
 pub fn save_local_cache(app_handle: &tauri::AppHandle, repos: &[LocalRepo]) -> Result<(), String> {
     let path = get_cache_path(app_handle);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
 
     let content = serde_json::to_string_pretty(repos)
         .map_err(|e| format!("キャッシュのシリアライズエラー: {}", e))?;

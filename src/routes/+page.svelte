@@ -471,7 +471,7 @@
     const next = { ...config, customTargets: customTargets.filter(t => t.id !== target.id) };
     try {
       await invoke('save_app_config', { config: next });
-      customTargets = next.customTargets;
+      customTargets = customTargets.filter(t => t.id !== target.id);
       config = { ...config, customTargets };
       showToast(`「${target.name}」を削除しました。`, 'info');
     } catch (e) {
@@ -485,13 +485,18 @@
       ? customTargets.map(t => t.id === savedTarget.id ? savedTarget : t)
       : [...customTargets, savedTarget];
     try {
-      await invoke('save_app_config', { config: { ...config, customTargets: targets } });
-      customTargets = targets;
+      const saved = await invoke<AppConfig>('save_app_config', { config: { ...config, customTargets: targets } });
+      const stored = saved.customTargets?.find(t => t.id === savedTarget.id) ?? savedTarget;
+      customTargets = customTargets.some(t => t.id === stored.id)
+        ? customTargets.map(t => t.id === stored.id ? stored : t)
+        : [...customTargets, stored];
       config = { ...config, customTargets };
       showToast(`「${savedTarget.name}」を登録・保存しました。`, 'success');
-      await checkCustomTargetsStatus();
+      void checkCustomTargetsStatus();
+      return true;
     } catch (e) {
       showToast(`設定保存エラー: ${e}`, 'error');
+      return false;
     }
   }
 

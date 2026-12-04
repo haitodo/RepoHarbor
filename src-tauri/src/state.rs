@@ -15,6 +15,10 @@ pub(crate) fn destination_lock_path(dest: &Path) -> PathBuf {
     dest.join(CONFIG_DIR).join(DESTINATION_LOCK_NAME)
 }
 
+pub(crate) fn backup_state_path(dest: &Path) -> PathBuf {
+    dest.join(CONFIG_DIR).join("backup_state.json")
+}
+
 #[derive(Default)]
 struct DestinationLockState {
     readers: usize,
@@ -153,7 +157,7 @@ pub fn load_backup_state(app: &tauri::AppHandle, dest: &str) -> Result<BackupSta
     if !Path::new(dest).is_dir() {
         return read_state(&shadow);
     }
-    let path = Path::new(dest).join("Config/backup_state.json");
+    let path = backup_state_path(Path::new(dest));
     let json = match fs::read_to_string(&path) {
         Ok(json) => json,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -181,7 +185,7 @@ pub fn save_backup_state(
     }
     let _guard = STATE_IO.lock().map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    write_atomic(&Path::new(dest).join("Config/backup_state.json"), &json)?;
+    write_atomic(&backup_state_path(Path::new(dest)), &json)?;
     write_atomic(&shadow_path(app, dest)?, &json)
 }
 

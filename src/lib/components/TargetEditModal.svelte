@@ -30,7 +30,8 @@
   export let userCategories: string[] = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
   export let onUpdateCategories: ((cats: string[]) => void) | undefined = undefined;
   export let onClose: () => void;
-  export let onSave: (target: CustomBackupTarget) => void;
+  export let onSave: (target: CustomBackupTarget) => Promise<boolean>;
+  let saving = false;
 
   interface FileSourceItem {
     path: string;
@@ -66,7 +67,7 @@
     try {
       const appWindow = getCurrentWebviewWindow();
       unlistenDragDrop = await appWindow.onDragDropEvent((event) => {
-        if (!isOpen) return;
+        if (!isOpen || saving) return;
         if (event.payload.type === 'enter' || event.payload.type === 'over') {
           isDragOver = true;
         } else if (event.payload.type === 'leave') {
@@ -294,42 +295,25 @@
 
   $: totalFileBytes = fileSources.reduce((acc, cur) => acc + (cur.size || 0), 0);
 
-  $: effectiveCategory = category ? normalizeCategory(category) : 'ドキュメント';
-  $: targetBaseName = name.trim() || (path ? extractBasename(path) : '未設定');
+  $: effectiveCategory = target && category === normalizeCategory(target.category)
+    ? target.category : category || 'ドキュメント';
+  $: destinationFolder = target && target.name === name.trim() && target.isDirectory === isDirectory
+    ? target.destinationFolder : isDirectory ? undefined : name.trim();
 
   $: resolvedPreviewPath = (() => {
-    const folderName = name.trim() || (isDirectory ? (path ? extractBasename(path) : '未設定') : 'ファイル保存先');
+    if (useCustomDestination && !customDestination.trim()) return '(個別保存先フォルダを指定してください)';
+    const label = name.trim() || '未設定';
+    const base = useCustomDestination ? customDestination : globalBackupDest || '<共通保存先未設定>';
+    const parts = [base.trim().replace(/[\\/]+$/, '')];
     if (useCustomDestination) {
-      if (!customDestination.trim()) {
-        return '(個別保存先フォルダを指定してください)';
-      }
-      const cleanDest = customDestination.trim().replace(/[\\/]+$/, '');
-      if (isDirectory) {
-        return `${cleanDest}\\${folderName}\\...`;
-      } else {
-        if (fileSources.length === 1) {
-          return `${cleanDest}\\${folderName}\\${fileSources[0].name}`;
-        } else if (fileSources.length > 1) {
-          return `${cleanDest}\\${folderName}\\ (${fileSources.length}件のファイル)`;
-        } else {
-          return `${cleanDest}\\${folderName}\\...`;
-        }
-      }
+      if (isDirectory) parts.push(label);
+      else if (destinationFolder) parts.push(destinationFolder);
     } else {
-      const cleanGlobal = (globalBackupDest || '').trim().replace(/[\\/]+$/, '');
-      const prefix = cleanGlobal || '<共通保存先未設定>';
-      if (isDirectory) {
-        return `${prefix}\\Files\\${effectiveCategory}\\${folderName}\\...`;
-      } else {
-        if (fileSources.length === 1) {
-          return `${prefix}\\Files\\${effectiveCategory}\\${folderName}\\${fileSources[0].name}`;
-        } else if (fileSources.length > 1) {
-          return `${prefix}\\Files\\${effectiveCategory}\\${folderName}\\ (${fileSources.length}件のファイル)`;
-        } else {
-          return `${prefix}\\Files\\${effectiveCategory}\\${folderName}\\...`;
-        }
-      }
+      parts.push('Files', effectiveCategory, destinationFolder || label);
     }
+    const contents = isDirectory || !fileSources.length ? '...'
+      : fileSources.length === 1 ? fileSources[0].name : `(${fileSources.length}件のファイル)`;
+    return [...parts, contents].join('\\');
   })();
 
   function syncPrimaryPath() {
@@ -519,7 +503,12 @@
     customExcludes = customExcludes.filter((_, i) => i !== index);
   }
 
-  function handleSave() {
+  async function handleSave() {
+    if (saving) return;
+    if (useCustomDestination && !customDestination.trim()) {
+      alert('個別保存先のフォルダを指定してください。');
+      return;
+    }
     if (!name.trim()) {
       alert('バックアップ名を入力してください。');
       return;
@@ -550,14 +539,16 @@
       }
     }
 
-    const finalCategory = category ? normalizeCategory(category) : 'ドキュメント';
-
+    const legacySingleFile = target && !target.isDirectory && !target.sourcePaths?.length && fileSources.length === 1;
+    const names = fileSources.map(s => s.name.trim());
+    const keepDefaultNames = target && !target.sourceNames?.length
+      && fileSources.every((s, i) => names[i] === extractBasename(s.path));
     const updatedTarget: CustomBackupTarget = {
       id: target?.id || `target-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: name.trim(),
       path: isDirectory ? path.trim() : (fileSources[0]?.path || ''),
       isDirectory,
-      category: finalCategory,
+      category: effectiveCategory,
       description: description.trim() || undefined,
       enabled,
       customExcludes,
@@ -570,18 +561,22 @@
       backupPath: target?.backupPath,
       syncDeletions: isDirectory && syncDeletions,
       customDestination: useCustomDestination && customDestination.trim() ? customDestination.trim() : null,
-      sourcePaths: !isDirectory ? fileSources.map(s => s.path) : undefined,
-      sourceNames: !isDirectory ? fileSources.map(s => s.name.trim()) : undefined,
-      destinationFolder: !isDirectory ? name.trim() : undefined,
+      sourcePaths: isDirectory || legacySingleFile ? undefined : fileSources.map(s => s.path),
+      sourceNames: isDirectory || keepDefaultNames ? undefined : names,
+      destinationFolder,
     };
 
-    onSave(updatedTarget);
-    onClose();
+    saving = true;
+    try {
+      if (await onSave(updatedTarget)) onClose();
+    } finally {
+      saving = false;
+    }
   }
 </script>
 
 {#if isOpen}
-  <div class="modal-overlay" use:modalFocus aria-label="バックアップ対象の編集・登録" role="dialog" aria-modal="true" tabindex="-1" on:click|self={onClose} on:keydown={(e) => e.key === 'Escape' && onClose()}>
+  <div class="modal-overlay" use:modalFocus aria-label="バックアップ対象の編集・登録" role="dialog" aria-modal="true" tabindex="-1" on:click|self={() => !saving && onClose()} on:keydown={(e) => e.key === 'Escape' && !saving && onClose()}>
     <div class="modal-card geek-panel">
       <!-- ヘッダー -->
       <div class="modal-header">
@@ -593,12 +588,12 @@
           {/if}
           <h2>{target ? 'バックアップ対象の編集' : (isDirectory ? '新規フォルダバックアップの登録' : '新規ファイルバックアップの登録')}</h2>
         </div>
-        <button class="btn-icon" on:click={onClose} title="閉じる">
+        <button class="btn-icon" disabled={saving} on:click={onClose} title="閉じる">
           <X size={16} />
         </button>
       </div>
 
-      <div class="modal-body">
+      <div class="modal-body" inert={saving}>
         <!-- 1. バックアップ種別 -->
         <div class="section">
           <span class="field-label">バックアップ種別</span>
@@ -982,9 +977,9 @@
 
       <!-- モーダルフッター -->
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" on:click={onClose}>キャンセル</button>
-        <button type="button" class="btn btn-primary" on:click={handleSave}>
-          <Save size={13} /> {target ? '変更を保存' : '登録する'}
+        <button type="button" class="btn btn-secondary" disabled={saving} on:click={onClose}>キャンセル</button>
+        <button type="button" class="btn btn-primary" disabled={saving} on:click={handleSave}>
+          <Save size={13} /> {saving ? '保存中…' : target ? '変更を保存' : '登録する'}
         </button>
       </div>
     </div>

@@ -56,6 +56,8 @@ fn shared_root_catalog_follows_outputs_and_detects_preserved_source_times() {
             .join(if group { "renamed" } else { "one" });
         assert_eq!(fs::read(&output).unwrap(), b"two");
         write_at_fixed_time(&output, b"bad");
+        assert_eq!(run(&mut target, &root, false).0, 1);
+        write_at_fixed_time(&output, b"bad");
         assert_eq!(run(&mut target, &root, true), (1, 1));
         fs::remove_file(&output).unwrap();
         assert_eq!(run(&mut target, &root, false).0, 1);
@@ -69,6 +71,33 @@ fn shared_root_catalog_follows_outputs_and_detects_preserved_source_times() {
     write_at_fixed_time(&output, b"bad");
     assert_eq!(run(&mut target, &root, false).0, 1);
     assert_eq!(fs::read(output).unwrap(), b"two");
+}
+
+#[test]
+fn invalidating_a_folder_keeps_neighboring_catalog_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("backup");
+    let source = tmp.path().join("source");
+    write_at_fixed_time(&source, b"abc");
+    let subtree = root.join("Files/docs");
+    let child = subtree.join("nested/file");
+    let sibling = root.join("Files/docs-old/file");
+    for path in [&child, &sibling] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_at_fixed_time(path, b"abc");
+    }
+    let catalog = Catalog::open(&root).unwrap();
+    assert_eq!(catalog.equal(&source, &child, false).unwrap(), Some(true));
+    assert_eq!(catalog.equal(&source, &sibling, false).unwrap(), Some(true));
+    catalog.commit().unwrap();
+    catalog.before_write(&subtree, true).unwrap();
+    catalog.commit().unwrap();
+    let catalog = Catalog::open(&root).unwrap();
+    DESTINATION_READS.set(0);
+    assert_eq!(catalog.equal(&source, &sibling, false).unwrap(), Some(true));
+    assert_eq!(DESTINATION_READS.get(), 0);
+    assert_eq!(catalog.equal(&source, &child, false).unwrap(), Some(true));
+    assert_eq!(DESTINATION_READS.get(), 1);
 }
 
 #[test]
@@ -237,6 +266,24 @@ fn status_catalog_locking_manifest_preservation_and_managed_file_guards() {
 
         // Managed files and their parent Config directory (subtree) must be protected.
         assert!(catalog.before_write(&manifest, false).is_err());
+        let state_file = crate::state::backup_state_path(&root);
+        fs::write(&state_file, b"{}").unwrap();
+        let mut target = custom_folder(&src_a);
+        target.is_directory = false;
+        target.custom_destination = Some(root.join("Config").display().to_string());
+        target.source_names = vec!["backup_state.json".into()];
+        let result = backup_custom_target(
+            &mut target,
+            root.to_str().unwrap(),
+            BackupOptions {
+                catalog: Some(&catalog),
+                ..Default::default()
+            },
+            &|_| Ok(()),
+            |_, _, _, _, _| {},
+        );
+        assert!(!result.success);
+        assert_eq!(fs::read(state_file).unwrap(), b"{}");
         assert!(catalog
             .before_write(&root.join("Config").join("repository-backup.lock"), false)
             .is_err());

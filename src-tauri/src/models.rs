@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 fn default_view_mode() -> String {
     "grid".to_string()
@@ -14,7 +15,7 @@ fn default_true() -> bool {
 }
 
 /// ユーザーが登録した任意のファイル・フォルダのバックアップ対象
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomBackupTarget {
     pub id: String,
@@ -58,6 +59,37 @@ pub struct CustomBackupTarget {
     /// 複数ファイルをまとめる保存先フォルダ名
     #[serde(default)]
     pub destination_folder: Option<String>,
+}
+
+impl CustomBackupTarget {
+    fn saved_file_name<'a>(&'a self, index: usize, source: &'a Path) -> &'a str {
+        self.source_names
+            .get(index)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::as_str)
+            .or_else(|| source.file_name()?.to_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn source_files(&self) -> impl Iterator<Item = (&Path, &str)> {
+        let paths = if self.source_paths.is_empty() {
+            std::slice::from_ref(&self.path)
+        } else {
+            &self.source_paths
+        };
+        paths.iter().enumerate().map(|(index, source)| {
+            let source = Path::new(source);
+            (source, self.saved_file_name(index, source))
+        })
+    }
+
+    pub(crate) fn backup_item_path(&self, directory: PathBuf) -> PathBuf {
+        if self.is_directory || !self.source_paths.is_empty() {
+            directory
+        } else {
+            directory.join(self.saved_file_name(0, Path::new(&self.path)))
+        }
+    }
 }
 
 /// ファイル追加時に取得するファイル情報
