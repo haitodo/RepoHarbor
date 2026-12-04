@@ -23,7 +23,7 @@
   export let searchQuery: string = '';
   export let onBackupSingle: (repo: MatchedRepo) => void;
   export let onLinkBackup: (repo: MatchedRepo) => void;
-  export let onChangeSync: (repo: MatchedRepo, enabled: boolean) => void;
+  export let onEditRepo: (repo: MatchedRepo) => void;
   export let hasAvailableBackups: boolean;
   export let onOpenExplorer: (path: string) => void;
   export let onOpenBackupExplorer: ((path: string) => void) | undefined = undefined;
@@ -375,9 +375,9 @@
     <div class="repo-table-container geek-panel">
       <table class="repo-table">
         <colgroup>
-          <col class="col-select"/><col class="col-status"/><col class="col-type"/>
-          <col class="col-name"/><col class="col-source"/><col class="col-path"/><col class="col-details"/>
-          <col class="col-backup"/><col class="col-actions"/>
+          <col class="col-select"/><col class="col-name"/><col class="col-status"/><col class="col-type"/>
+          <col class="col-source"/><col class="col-path"/><col class="col-details"/>
+          <col class="col-policy"/><col class="col-update"/><col class="col-date"/><col class="col-date"/><col class="col-actions"/>
         </colgroup>
         <thead>
           <tr>
@@ -391,22 +391,25 @@
                 aria-label="表示中の全選択 / 解除"
               />
             </th>
+            <th class="col-name clickable-header" title="対象名" on:click={() => toggleSort('name-asc')}>
+              <span>対象名</span>
+              {#if sortBy === 'name-asc'}<span class="sort-arrow">▲</span>{:else if sortBy === 'name-desc'}<span class="sort-arrow">▼</span>{/if}
+            </th>
             <th class="col-status clickable-header" title="同期ステータス" on:click={() => toggleSort('needs-backup')}>
               <span>同期状態</span>
               {#if sortBy === 'needs-backup'}<span class="sort-arrow">▼</span>{/if}
             </th>
             <th class="col-type" title="種別 / Git の状態">種別 / Git</th>
-            <th class="col-name clickable-header" title="対象名" on:click={() => toggleSort('name-asc')}>
-              <span>対象名</span>
-              {#if sortBy === 'name-asc'}<span class="sort-arrow">▲</span>{:else if sortBy === 'name-desc'}<span class="sort-arrow">▼</span>{/if}
-            </th>
             <th class="col-source" title="カテゴリ / ソース">分類</th>
             <th class="col-path" title="コピー元のパス">パス</th>
             <th class="col-details" title="ファイル詳細 / コミット SHA">詳細 / SHA</th>
-            <th class="col-backup clickable-header" title="更新対象の最終保存日時で並べ替え" on:click={() => toggleSort('backup-desc')}>
-              <span>バックアップ</span>
+            <th class="col-policy">削除の反映</th>
+            <th class="col-update clickable-header" title="更新対象の最終バックアップ日時で並べ替え" on:click={() => toggleSort('backup-desc')}>
+              <span>更新対象</span>
               {#if sortBy === 'backup-desc'}<span class="sort-arrow">▼</span>{:else if sortBy === 'backup-asc'}<span class="sort-arrow">▲</span>{/if}
             </th>
+            <th class="col-date">ローカル最終保存</th>
+            <th class="col-date">ミラー最終取得</th>
             <th class="col-actions">操作</th>
           </tr>
         </thead>
@@ -418,7 +421,7 @@
               selected={selectedRepoIds.has(repo.id)}
               onToggleSelect={toggleSelectRepo}
               onBackup={onBackupSingle}
-              {onLinkBackup} {onChangeSync} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
+              {onLinkBackup} {onEditRepo} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
               onOpenExplorer={onOpenExplorer}
               {onOpenBackupExplorer}
               {isBackingUp}
@@ -457,7 +460,7 @@
           selected={selectedRepoIds.has(repo.id)}
           onToggleSelect={toggleSelectRepo}
           onBackup={onBackupSingle} 
-          {onLinkBackup} {onChangeSync} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
+          {onLinkBackup} {onEditRepo} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
           onOpenExplorer={onOpenExplorer}
           {onOpenBackupExplorer}
           {isBackingUp}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { modalFocus } from '#lib/modalFocus.ts';
+  import BackupModeField from './BackupModeField.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
   import { onMount, onDestroy } from 'svelte';
@@ -878,14 +879,7 @@
 
         {#if isDirectory}
           <div class="section">
-            <label class="field-label" for="target-backup-mode">バックアップ方式</label>
-            <select id="target-backup-mode" class="input-full" bind:value={syncDeletions}>
-              <option value={false}>削除を反映しない</option>
-              <option value={true}>削除を反映する</option>
-            </select>
-            {#if syncDeletions}
-              <p class="section-desc">初回の同期で、保存先から退避する項目を確認します。</p>
-            {/if}
+            <BackupModeField bind:syncDeletions />
           </div>
         {/if}
 

@@ -10,6 +10,7 @@
   import SyncPreviewDialog from '#lib/components/SyncPreviewDialog.svelte';
   import SettingsModal from '#lib/components/SettingsModal.svelte';
   import TargetEditModal from '#lib/components/TargetEditModal.svelte';
+  import RepoSettingsDialog from '#lib/components/RepoSettingsDialog.svelte';
   import LogViewerModal from '#lib/components/LogViewerModal.svelte';
   import BackupProgressBanner from '#lib/components/BackupProgressBanner.svelte';
   import type { 
@@ -41,6 +42,7 @@
   let backupPrompt: { repo: MatchedRepo; backups: ExistingBackup[]; resolve: (choice: BackupChoice | null) => void } | null = null;
   let syncPreview: SyncPreview | null = null;
   let isSavingRepoPolicy = false;
+  let editingRepo: MatchedRepo | null = null;
   let customTargets: CustomBackupTarget[] = [];
   let logs: string[] = [];
 
@@ -367,15 +369,14 @@
     }
   }
 
-  async function handleChangeRepoSync(repo: MatchedRepo, syncDeletions: boolean) {
-    if (isBackingUp || isSavingRepoPolicy || repo.syncDeletions === syncDeletions) return;
+  async function saveRepoPolicy(syncDeletions: boolean) {
+    const repo = editingRepo;
+    if (!repo || isBackingUp || isSavingRepoPolicy) throw new Error('処理の完了後に再度お試しください。');
     isSavingRepoPolicy = true;
     try {
       await invoke('save_repo_backup_policy', { id: repo.id, syncDeletions });
       matchedRepos = matchedRepos.map(row => row.id === repo.id ? { ...row, syncDeletions } : row);
       await rematch();
-    } catch (e) {
-      showToast(`バックアップ方式の保存に失敗しました: ${e}`, 'error');
     } finally {
       isSavingRepoPolicy = false;
     }
@@ -685,7 +686,7 @@
       onViewModeChange={handleViewModeChange}
       onBackupSingle={handleBackupSingle}
       onLinkBackup={(repo) => handleBackupSingle(repo, true)}
-      onChangeSync={handleChangeRepoSync}
+      onEditRepo={repo => editingRepo = repo}
       hasAvailableBackups={availableBackups.length > 0}
       onBackupSelected={(repos) => handleBackupSelectedUnified(repos, [])}
       onBackupCustomTarget={handleBackupSingleCustomTarget}
@@ -706,6 +707,10 @@
     <div class="toast {toastType} geek-panel">
       <span>{toastMessage}</span>
     </div>
+  {/if}
+
+  {#if editingRepo}
+    <RepoSettingsDialog repo={editingRepo} saving={isSavingRepoPolicy} onClose={() => editingRepo = null} onSave={saveRepoPolicy} />
   {/if}
 
   {#if isTargetEditOpen}

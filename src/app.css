@@ -249,6 +249,7 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
 
 .repo-table {
   width: 100%;
+  min-width: 50rem;
   table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
@@ -257,15 +258,18 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
   text-align: left;
 }
 
-/* In compact tables the target name gets the space left by the other columns. */
+/* Reserve space for the full timestamps and let long target names ellipsize. */
 .repo-table col.col-select { width: 26px; }
-.repo-table col.col-status { width: 5.5rem; }
-.repo-table col.col-type { width: 8%; }
-.repo-table col.col-source { width: 9%; }
-.repo-table col.col-path { width: 8%; }
-.repo-table col.col-details { width: 7%; }
-.repo-table col.col-backup { width: 11.5rem; }
-.repo-table col.col-actions { width: 22rem; }
+.repo-table col.col-status { width: 5rem; }
+.repo-table col.col-type { width: 5.5rem; }
+.repo-table col.col-source { width: 5.5rem; }
+.repo-table col.col-path { width: clamp(6rem, 9cqi, 16rem); }
+.repo-table col.col-details { width: 5rem; }
+.repo-table col.col-policy { width: 4.75rem; }
+.repo-table col.col-update { width: 5.5rem; }
+.repo-table col.col-date { width: 7.5rem; }
+.repo-table col.col-actions { width: 25.75rem; }
+.repo-table td.col-date { font-size: 0.78rem; font-variant-numeric: tabular-nums; }
 .repo-table .col-select { text-align: center; }
 .repo-table th.col-actions { text-align: right; }
 
@@ -328,50 +332,36 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
 }
 .repo-table .action-buttons button:focus-visible { outline-offset: -2px; }
 
-@container library (min-width: 1080px) {
-  .repo-table col.col-name { width: clamp(18rem, 20cqi, 24rem); }
-  .repo-table col.col-path { width: auto; }
-}
-@container library (min-width: 1600px) {
-  .repo-table col.col-type { width: 8rem; }
-  .repo-table col.col-source { width: 9rem; }
-  .repo-table col.col-details { width: 7rem; }
-}
-@container library (max-width: 1300px) {
-  .repo-table col.col-actions { width: 13rem; }
+@container library (max-width: 1590px) {
+  .repo-table col.col-actions { width: 13.75rem; }
   .repo-table .action-buttons button:not(.save-action) { width: 24px; padding: 0; }
   .repo-table .action-buttons button:not(.save-action) span { display: none; }
 }
 
 /* Hidden fields are also available in the target name's tooltip. */
-@container library (max-width: 860px) {
+@container library (max-width: 1250px) {
   .repo-table .col-path { display: none; }
 }
-@container library (max-width: 760px) {
+@container library (max-width: 1120px) {
   .repo-table .col-details { display: none; }
 }
-@container library (max-width: 650px) {
-  .repo-table .col-type { display: none; }
-  .repo-table .repo-owner, .repo-table .target-desc, .repo-table .icons { display: none; }
-  .repo-table col.col-actions { width: 140px; }
+@container library (max-width: 1030px) {
+  .repo-table col.col-actions { width: 10.75rem; }
   .repo-table .action-buttons .save-action { width: 24px; padding: 0; }
   .repo-table .action-buttons .save-action span { display: none; }
 }
-@container library (max-width: 540px) {
+@container library (max-width: 970px) {
   .repo-table .col-source { display: none; }
 }
-@container library (max-width: 430px) {
-  .repo-table .col-backup { display: none; }
-  .repo-table col.col-status { width: 4.5rem; }
+@container library (max-width: 890px) {
+  .repo-table .col-type { display: none; }
+  .repo-table .repo-owner, .repo-table .target-desc { display: none; }
 }
-@container library (max-width: 365px) {
-  .repo-table col.col-select { width: 21px; }
-  .repo-table col.col-status { width: 3.5rem; }
-  .repo-table col.col-actions { width: 116px; }
-  .repo-table .action-buttons { gap: 2px; }
-  .repo-table .action-buttons button:not(.save-action), .repo-table .action-buttons .save-action { width: 20px; }
-  .repo-table th, .repo-table td { padding-inline: 3px; }
-  .repo-table .badge { gap: 2px; padding-inline: 2px; }
+@container library (max-width: 51rem) {
+  .repo-table-container { overflow: auto; max-height: 75dvh; }
+  .repo-table .col-name { position: sticky; left: 0; box-shadow: 1px 0 var(--border-color); }
+  .repo-table td.col-name, .repo-table tr:hover td.col-name { background: var(--bg-surface); }
+  .repo-table th.col-name { z-index: 11; }
 }
 
 .repo-table tr:last-child td {

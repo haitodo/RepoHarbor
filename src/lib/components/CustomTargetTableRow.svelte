@@ -3,7 +3,6 @@
     Folder, 
     File, 
     Files,
-    Clock, 
     Play, 
     RefreshCw, 
     Tag, 
@@ -14,6 +13,7 @@
     Database
   } from '@lucide/svelte';
   import type { CustomBackupTarget } from '#lib/types.ts';
+  import { formatBackupTime } from '#lib/backupDisplay.ts';
 
   export let target: CustomBackupTarget;
   export let onBackup: (target: CustomBackupTarget) => void;
@@ -69,7 +69,7 @@
     : (fileCount > 1 ? `${fileCount}ファイル` : '単一ファイル');
   $: paths = target.sourcePaths?.length ? target.sourcePaths : [target.path];
   $: categoryLabel = getCategoryLabel(target.category);
-  $: savedAt = target.lastBackup ? new Date(target.lastBackup).toLocaleString('ja-JP') : '未保存';
+  $: savedAt = formatBackupTime(target.lastBackup, '未保存');
   $: nameTitle = [
     target.name, target.description, paths.join('\n'),
     [typeLabel, categoryLabel, statsLabel].join(' · '),
@@ -93,6 +93,15 @@
       on:change={() => onToggleSelect && onToggleSelect(target)}
       title="選択"
     />
+  </td>
+
+  <td class="col-name" title={nameTitle}>
+    <div class="target-name-box">
+      <span class="target-name">{target.name}</span>
+      {#if target.description}
+        <span class="target-desc" title={target.description}>({target.description})</span>
+      {/if}
+    </div>
   </td>
 
   <td class="col-status" title={statusTitle}>
@@ -121,16 +130,6 @@
       {/if}
       <span class="cell-text">{typeLabel}</span>
     </span>
-  </td>
-
-  <td class="col-name" title={nameTitle}>
-    <div class="target-name-box">
-      <span class="target-name">{target.name}</span>
-      {#if target.description}
-        <span class="target-desc" title={target.description}>({target.description})</span>
-      {/if}
-    </div>
-    <span class="badge">{target.isDirectory && target.syncDeletions ? '削除を反映する' : '削除を反映しない'}</span>
   </td>
 
   <td class="col-source" title={categoryLabel}>
@@ -162,15 +161,10 @@
     </span>
   </td>
 
-  <td class="col-backup" title={savedAt}>
-    <span class="date-text">
-      {#if target.lastBackup}
-        <Clock size={10} /><span class="cell-text">{new Date(target.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
-      {:else}
-        未保存
-      {/if}
-    </span>
-  </td>
+  <td class="col-policy">{target.isDirectory && target.syncDeletions ? '反映する' : '反映しない'}</td>
+  <td class="col-update">ローカル</td>
+  <td class="col-date">{savedAt}</td>
+  <td class="col-date">—</td>
 
   <td class="col-actions">
     <div class="action-buttons">
@@ -346,13 +340,6 @@
 
   .stat-tag {
     color: var(--accent-cyan);
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-  }
-
-  .date-text {
-    color: var(--text-muted);
     display: inline-flex;
     align-items: center;
     gap: 3px;

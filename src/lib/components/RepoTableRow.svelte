@@ -1,5 +1,5 @@
 <script lang="ts">
-  import RepoBackupMode from './RepoBackupMode.svelte';
+  import { repoBackupDisplay } from '#lib/backupDisplay.ts';
   import { 
     Folder, 
     Lock, 
@@ -9,13 +9,13 @@
     Cloud, 
     GitBranch, 
     ExternalLink,
+    Edit2,
     Play,
     RefreshCw,
     Link2
   } from '@lucide/svelte';
   import { getGithubUrl, openGithubUrl } from '#lib/utils.ts';
   import type { MatchedRepo } from '#lib/types.ts';
-  import RepoBackupStatus from './RepoBackupStatus.svelte';
 
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
@@ -28,11 +28,12 @@
   export let activeId: string | null = null;
   export let canLink: boolean;
   export let onLinkBackup: (repo: MatchedRepo) => void;
-  export let onChangeSync: (repo: MatchedRepo, enabled: boolean) => void;
+  export let onEditRepo: (repo: MatchedRepo) => void;
   export let activeStep: string | null = null;
 
   $: isCurrentProcessing = activeId === repo.id;
   $: githubUrl = getGithubUrl(repo);
+  $: backup = repoBackupDisplay(repo);
 
   function getSyncBadge(status: string) {
     switch (status) {
@@ -85,6 +86,21 @@
     />
   </td>
 
+  <td class="col-name" title={nameTitle}>
+    <div class="repo-name-box">
+      <span class="repo-name">{repo.name}</span>
+      {#if repo.owner}
+        <span class="repo-owner">/{repo.owner}</span>
+      {/if}
+
+      <span class="icons">
+        {#if repo.isPrivate}<span title="Private Repository"><Lock size={10} /></span>{/if}
+        {#if repo.isFork}<span title="Forked Repository"><GitFork size={10} /></span>{/if}
+        {#if repo.isArchived}<span title="Archived Repository"><Archive size={10} /></span>{/if}
+      </span>
+    </div>
+  </td>
+
   <td class="col-status" title={statusTitle}>
     {#if isCurrentProcessing}
       <span class="badge badge-processing">
@@ -102,24 +118,6 @@
     {:else}
       <span class="text-dim">-</span>
     {/if}
-  </td>
-
-  <td class="col-name" title={nameTitle}>
-    <div class="repo-name-box">
-      <span class="repo-name">{repo.name}</span>
-      {#if repo.owner}
-        <span class="repo-owner">/{repo.owner}</span>
-      {/if}
-
-      <span class="icons">
-        {#if repo.isPrivate}<span title="Private Repository"><Lock size={10} /></span>{/if}
-        {#if repo.isFork}<span title="Forked Repository"><GitFork size={10} /></span>{/if}
-        {#if repo.isArchived}<span title="Archived Repository"><Archive size={10} /></span>{/if}
-      </span>
-    </div>
-    <RepoBackupMode name={repo.name} syncDeletions={repo.syncDeletions} disabled={isBackingUp}
-      onChange={(enabled) => onChangeSync(repo, enabled)}/>
-    <div class="compact-backup-status"><RepoBackupStatus {repo} /></div>
   </td>
 
   <td class="col-source" title={sourceLabel}>
@@ -148,12 +146,15 @@
     {/if}
   </td>
 
-  <td class="col-backup">
-    <RepoBackupStatus {repo} />
-  </td>
+  <td class="col-policy">{repo.syncDeletions ? '反映する' : '反映しない'}</td>
+  <td class="col-update" title={repo.localGitStatus === 'Offline' ? 'ローカル（非接続）' : backup.updateTarget}>{backup.updateTarget}</td>
+  <td class="col-date">{backup.localSaved ?? '—'}</td>
+  <td class="col-date">{backup.mirrorFetched ?? '—'}</td>
 
   <td class="col-actions">
     <div class="action-buttons">
+      <button class="btn-icon" on:click={() => onEditRepo(repo)} disabled={isBackingUp}
+        aria-label={repo.name + 'の設定を編集'} title="設定を編集"><Edit2 size={12} /></button>
       {#if repo.localPath}
         <button class="btn btn-secondary btn-xs" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} aria-label="作業フォルダを開く" title={`作業フォルダを開く\n${repo.localPath}`}>
           <Folder size={11} />
@@ -280,17 +281,6 @@
     align-items: center;
     gap: 3px;
     white-space: nowrap;
-  }
-
-  .compact-backup-status {
-    display: none;
-  }
-
-  @container library (max-width: 430px) {
-    .compact-backup-status {
-      display: block;
-      margin-top: 2px;
-    }
   }
 
   .repo-row.processing {

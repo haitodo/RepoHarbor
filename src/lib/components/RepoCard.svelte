@@ -1,5 +1,4 @@
 <script lang="ts">
-  import RepoBackupMode from './RepoBackupMode.svelte';
   import { 
     Folder, 
     Lock, 
@@ -9,6 +8,7 @@
     Cloud, 
     GitBranch, 
     ExternalLink,
+    Edit2,
     Play,
     RefreshCw,
     Link2
@@ -28,7 +28,7 @@
   export let activeId: string | null = null;
   export let canLink: boolean;
   export let onLinkBackup: (repo: MatchedRepo) => void;
-  export let onChangeSync: (repo: MatchedRepo, enabled: boolean) => void;
+  export let onEditRepo: (repo: MatchedRepo) => void;
   export let activeStep: string | null = null;
   export let compact: boolean = false;
 
@@ -84,8 +84,7 @@
     </div>
 
     <div class="badges">
-      <RepoBackupMode name={repo.name} syncDeletions={repo.syncDeletions} disabled={isBackingUp}
-        onChange={(enabled) => onChangeSync(repo, enabled)}/>
+      <span class="badge">{repo.syncDeletions ? '削除を反映する' : '削除を反映しない'}</span>
       {#if isCurrentProcessing}
         <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
           <RefreshCw size={10} class="spin" />
@@ -138,6 +137,8 @@
   </div>
 
   <div class="card-actions">
+    <button class="btn-icon edit-action" disabled={isBackingUp} on:click={() => onEditRepo(repo)}
+      aria-label={repo.name + 'の設定を編集'} title="設定を編集"><Edit2 size={13} /></button>
     {#if repo.localPath}
       <button class="btn btn-secondary btn-sm" on:click={() => repo.localPath && onOpenExplorer(repo.localPath)} title="ローカル作業フォルダを開く">
         <Folder size={11} />
@@ -347,6 +348,8 @@
     padding-top: 10px;
     flex-wrap: wrap;
   }
+
+  .edit-action { margin-right: auto; }
 
   .repo-card.processing {
     border-color: var(--accent-cyan);
