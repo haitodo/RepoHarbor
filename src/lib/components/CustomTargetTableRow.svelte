@@ -130,6 +130,7 @@
         <span class="target-desc" title={target.description}>({target.description})</span>
       {/if}
     </div>
+    <span class="badge">{target.isDirectory && target.syncDeletions ? '削除を反映する' : '削除を反映しない'}</span>
   </td>
 
   <td class="col-source" title={categoryLabel}>

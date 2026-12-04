@@ -23,6 +23,7 @@
   export let searchQuery: string = '';
   export let onBackupSingle: (repo: MatchedRepo) => void;
   export let onLinkBackup: (repo: MatchedRepo) => void;
+  export let onChangeSync: (repo: MatchedRepo, enabled: boolean) => void;
   export let hasAvailableBackups: boolean;
   export let onOpenExplorer: (path: string) => void;
   export let onOpenBackupExplorer: ((path: string) => void) | undefined = undefined;
@@ -417,7 +418,7 @@
               selected={selectedRepoIds.has(repo.id)}
               onToggleSelect={toggleSelectRepo}
               onBackup={onBackupSingle}
-              {onLinkBackup} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
+              {onLinkBackup} {onChangeSync} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
               onOpenExplorer={onOpenExplorer}
               {onOpenBackupExplorer}
               {isBackingUp}
@@ -456,7 +457,7 @@
           selected={selectedRepoIds.has(repo.id)}
           onToggleSelect={toggleSelectRepo}
           onBackup={onBackupSingle} 
-          {onLinkBackup} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
+          {onLinkBackup} {onChangeSync} canLink={hasAvailableBackups && !!repo.localPath && repo.localGitStatus !== 'Offline'}
           onOpenExplorer={onOpenExplorer}
           {onOpenBackupExplorer}
           {isBackingUp}

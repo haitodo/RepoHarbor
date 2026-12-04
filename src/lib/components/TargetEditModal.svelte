@@ -53,6 +53,7 @@
   let newExcludeInput: string = '';
   let useCustomDestination: boolean = false;
   let customDestination: string = '';
+  let syncDeletions = false;
   let lastOpen: boolean = false;
   let lastTargetId: string | null | undefined = undefined;
   let isDragOver: boolean = false;
@@ -136,6 +137,7 @@
       customExcludes = [...(target.customExcludes || [])];
       useCustomDestination = !!(target.customDestination && target.customDestination.trim());
       customDestination = target.customDestination || '';
+      syncDeletions = !!target.syncDeletions;
     } else {
       isDirectory = defaultType === 'folder';
       name = '';
@@ -147,6 +149,7 @@
       customExcludes = isDirectory ? ['*.tmp', '.cache/**', 'node_modules/**'] : [];
       useCustomDestination = false;
       customDestination = '';
+      syncDeletions = false;
     }
     newCategoryInput = '';
     isDragOver = false;
@@ -564,6 +567,7 @@
       lastBytesCopied: target?.lastBytesCopied || 0,
       needsBackup: target ? target.needsBackup : true,
       backupPath: target?.backupPath,
+      syncDeletions: isDirectory && syncDeletions,
       customDestination: useCustomDestination && customDestination.trim() ? customDestination.trim() : null,
       sourcePaths: !isDirectory ? fileSources.map(s => s.path) : undefined,
       sourceNames: !isDirectory ? fileSources.map(s => s.name.trim()) : undefined,
@@ -871,6 +875,19 @@
             </button>
           </div>
         </div>
+
+        {#if isDirectory}
+          <div class="section">
+            <label class="field-label" for="target-backup-mode">バックアップ方式</label>
+            <select id="target-backup-mode" class="input-full" bind:value={syncDeletions}>
+              <option value={false}>削除を反映しない</option>
+              <option value={true}>削除を反映する</option>
+            </select>
+            {#if syncDeletions}
+              <p class="section-desc">初回の同期で、保存先から退避する項目を確認します。</p>
+            {/if}
+          </div>
+        {/if}
 
         <!-- 5. 保存先ストレージ / ディレクトリ設定 -->
         <div class="section">

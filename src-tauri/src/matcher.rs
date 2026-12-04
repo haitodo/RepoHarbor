@@ -262,6 +262,8 @@ pub fn match_with_excludes(
         let last_backup = display_state.and_then(|s| s.last_backup.clone());
         let mut repo = MatchedRepo {
             id,
+            sync_deletions: true,
+            sync_revision: None,
             name: name.clone(),
             owner: gh
                 .map(|g| g.owner.clone())

@@ -1,14 +1,15 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { modalFocus } from '#lib/modalFocus.ts';
   import { invoke } from '@tauri-apps/api/core';
   import { openGithubUrl } from '#lib/utils.ts';
   import { X, Plus, Trash2, Folder, FolderOpen, Save, Key, Settings2, Code, Filter, HelpCircle, ExternalLink, ChevronDown, ChevronUp, Info, Tag, RotateCcw } from '@lucide/svelte';
-  import type { AppConfig } from '#lib/types.ts';
+  import type { AppConfig, RetentionChange, RetentionPreview } from '#lib/types.ts';
 
   export let config: AppConfig;
   export let isOpen: boolean = false;
   export let onClose: () => void;
-  export let onSave: (newConfig: AppConfig) => void;
+  export let onSave: (newConfig: AppConfig, retentionChange?: RetentionChange) => Promise<boolean>;
 
   let localConfig: AppConfig = JSON.parse(JSON.stringify(config));
   let newPathInput: string = '';
@@ -16,6 +17,14 @@
   let newCategoryInput: string = '';
   let section: 'backup' | 'github' | 'rules' = 'backup';
   let showTokenGuide: boolean = false;
+  let limitRetention = true;
+  let retentionDays: number | undefined = 30;
+  let review: { destination: string; result: RetentionPreview } | null = null;
+  let readingRetirements = false;
+  let retentionError = '';
+  let saving = false;
+  let retentionReviewPanel: HTMLElement;
+  $: activeReview = limitRetention && review && review.destination === localConfig.backupDestination ? review.result : null;
 
   let lastOpen: boolean = false;
 
@@ -29,6 +38,10 @@
       cloned.userCategories = ['ドキュメント', '設定・環境', 'プロジェクト', 'メディア', 'その他'];
     }
     localConfig = cloned;
+    limitRetention = config.retiredRetention?.days !== null;
+    retentionDays = config.retiredRetention?.days ?? 30;
+    review = null;
+    retentionError = '';
   }
 
   $: if (isOpen && !lastOpen) {
@@ -129,13 +142,54 @@
     };
   }
 
-  function handleSave() {
-    onSave({
-      ...localConfig,
-      customTargets: config.customTargets || [],
-      viewMode: config.viewMode || localConfig.viewMode || 'grid'
-    });
-    onClose();
+  async function reviewRetirements() {
+    const destination = localConfig.backupDestination;
+    readingRetirements = true;
+    retentionError = '';
+    review = null;
+    try {
+      const result = await invoke<RetentionPreview>('preview_retired_retention', { backupDest: destination });
+      review = { destination, result };
+      await tick();
+      retentionReviewPanel?.scrollIntoView({ block: 'nearest' });
+    } catch (error) {
+      retentionError = `退避分の一覧を取得できませんでした。 ${error}`;
+    } finally {
+      readingRetirements = false;
+    }
+  }
+
+  async function handleSave() {
+    if (saving || readingRetirements) return;
+    retentionError = '';
+    if (limitRetention && (retentionDays === undefined || !Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 4294967295)) {
+      section = 'backup';
+      retentionError = '保管日数は1日以上で入力してください。';
+      return;
+    }
+    const savedDays = config.retiredRetention ? config.retiredRetention.days : 30;
+    const days = limitRetention ? retentionDays ?? null : null;
+    if (days !== null && savedDays === null && !activeReview) {
+      section = 'backup';
+      await reviewRetirements();
+      return;
+    }
+    let retentionChange: RetentionChange | undefined;
+    if (days !== savedDays || activeReview) {
+      retentionChange = { days, confirmedArchives: activeReview?.archives.map(archive => archive.id) };
+    }
+    saving = true;
+    try {
+      const saved = await onSave({
+        ...localConfig,
+        customTargets: config.customTargets || [],
+        viewMode: config.viewMode || localConfig.viewMode || 'grid'
+      }, retentionChange);
+      if (saved) onClose();
+      else review = null;
+    } finally {
+      saving = false;
+    }
   }
 </script>
 
@@ -177,6 +231,73 @@
               <FolderOpen size={13} /> 参照...
             </button>
           </div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">
+            <Trash2 size={13} class="sec-icon" />
+            <h3>退避ファイルの保管期間</h3>
+          </div>
+          <div class="input-add-group retention-controls">
+            <select aria-label="退避ファイルの保管期間" bind:value={limitRetention} on:change={() => { review = null; retentionError = ''; }}>
+              <option value={true}>日数を指定</option>
+              <option value={false}>無期限</option>
+            </select>
+            {#if limitRetention}
+              <input aria-label="保管日数" type="number" min="1" max="4294967295" step="1" bind:value={retentionDays} />
+              <span>日</span>
+              <button type="button" class="btn btn-secondary" disabled={readingRetirements || saving} on:click={reviewRetirements}>
+                {readingRetirements ? '確認中…' : '既存の退避分を確認'}
+              </button>
+            {/if}
+          </div>
+          {#if limitRetention}
+            <p class="section-desc">期限切れの退避分は、同じ保存先で次にバックアップが成功したときに削除されます。</p>
+            {#if !activeReview}
+              <p class="section-desc">退避日の記録がない分にも保管期間を適用するには、一覧を確認して保存してください。</p>
+            {/if}
+          {/if}
+          {#if activeReview}
+            <div class="retention-review" bind:this={retentionReviewPanel}>
+              <h4>保管期間を適用する既存の退避分（{activeReview.archives.length}件）</h4>
+              <p class="section-desc">
+                {config.retiredRetention?.startedAt
+                  ? `保管設定の開始日（${new Date(config.retiredRetention.startedAt).toLocaleDateString('ja-JP')}）から数えます。`
+                  : '確認して保存すると、今日から保管期間を数えます。'}
+              </p>
+              {#if activeReview.archives.length}
+                <ul class="retirement-paths">
+                  {#each activeReview.archives as archive (archive.id)}
+                    <li>
+                      <details>
+                        <summary>{archive.path}</summary>
+                        {#if archive.items.length}
+                          <ul class="retirement-contents">
+                            {#each archive.items as item}
+                              <li>{item}</li>
+                            {/each}
+                          </ul>
+                        {:else}
+                          <p>空のフォルダ</p>
+                        {/if}
+                      </details>
+                    </li>
+                  {/each}
+                </ul>
+              {:else}
+                <p class="section-desc">対象となる既存の退避分はありません。</p>
+              {/if}
+              {#if activeReview.unavailable.length}
+                <p class="section-desc">アクセスできない保存先は、接続後にこの画面で確認できます。</p>
+                <ul class="retirement-paths">
+                  {#each activeReview.unavailable as path}
+                    <li>{path}</li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {/if}
+          {#if retentionError}<p class="section-desc" role="alert">{retentionError}</p>{/if}
         </div>
 
         <!-- 探査パス一覧 -->
@@ -373,8 +494,8 @@
 
       <div class="modal-footer">
         <button class="btn btn-secondary" on:click={onClose}>キャンセル</button>
-        <button class="btn btn-primary" on:click={handleSave}>
-          <Save size={13} /> 設定を保存
+        <button class="btn btn-primary" disabled={saving || readingRetirements} on:click={handleSave}>
+          <Save size={13} /> {activeReview ? '確認して保存' : '設定を保存'}
         </button>
       </div>
     </div>
@@ -382,6 +503,36 @@
 {/if}
 
 <style>
+  .retention-controls { flex-wrap: wrap; align-items: center; }
+  .retention-controls input { flex: 0 1 5rem; width: 5rem; }
+  .retention-controls select {
+    padding: 6px 8px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-main);
+  }
+  .retention-review {
+    display: grid;
+    gap: 5px;
+    padding: 9px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+  }
+  .retention-review h4 { font-size: 0.78rem; }
+  .retirement-paths {
+    max-height: 10rem;
+    overflow: auto;
+    padding-left: 1.35rem;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    overflow-wrap: anywhere;
+  }
+
+  .retirement-paths summary { cursor: pointer; }
+  .retirement-contents { margin-left: 1rem; }
+
   .settings-nav {
     display: flex;
     gap: 5px;

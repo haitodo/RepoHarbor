@@ -1,4 +1,5 @@
-use crate::models::{AppConfig, CustomBackupTarget, LocalRepo};
+use crate::models::{AppConfig, CustomBackupTarget, LocalRepo, RepoBackupPolicy};
+use crate::retention::{self, RetentionChange};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -47,6 +48,7 @@ static CONFIG_WRITE: Mutex<()> = Mutex::new(());
 fn same_target(a: &CustomBackupTarget, b: &CustomBackupTarget) -> bool {
     a.path == b.path
         && a.is_directory == b.is_directory
+        && a.sync_deletions == b.sync_deletions
         && a.name == b.name
         && a.category == b.category
         && a.source_paths == b.source_paths
@@ -64,14 +66,26 @@ fn copy_backup_status(from: &CustomBackupTarget, to: &mut CustomBackupTarget) {
     to.last_bytes_copied = from.last_bytes_copied;
     to.needs_backup = from.needs_backup;
     to.backup_path.clone_from(&from.backup_path);
+    to.sync_scope.clone_from(&from.sync_scope);
 }
 
-pub fn save_settings(app: &tauri::AppHandle, mut next: AppConfig) -> Result<(), String> {
+pub fn save_settings(
+    app: &tauri::AppHandle,
+    mut next: AppConfig,
+    retention_change: Option<RetentionChange>,
+) -> Result<AppConfig, String> {
     let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
     let current = load_config(app)?;
+    next.repo_backup_policies
+        .clone_from(&current.repo_backup_policies);
+    next.retired_retention = match retention_change {
+        Some(change) => retention::apply_change(&current, &next.backup_destination, change)?,
+        None => current.retired_retention.clone(),
+    };
     let existing: std::collections::HashMap<_, _> =
         current.custom_targets.iter().map(|t| (&t.id, t)).collect();
     for target in &mut next.custom_targets {
+        target.sync_scope = None;
         if let Some(old) = existing
             .get(&target.id)
             .filter(|old| same_target(old, target))
@@ -79,7 +93,25 @@ pub fn save_settings(app: &tauri::AppHandle, mut next: AppConfig) -> Result<(), 
             copy_backup_status(old, target);
         }
     }
-    save_config(app, &next)
+    save_config(app, &next)?;
+    Ok(next)
+}
+
+pub fn save_repo_backup_policy(
+    app: &tauri::AppHandle,
+    id: String,
+    sync_deletions: bool,
+) -> Result<(), String> {
+    let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
+    let mut config = load_config(app)?;
+    config.repo_backup_policies.insert(
+        id,
+        RepoBackupPolicy {
+            sync_deletions,
+            revision: uuid::Uuid::new_v4().to_string(),
+        },
+    );
+    save_config(app, &config)
 }
 
 pub fn save_target_result(

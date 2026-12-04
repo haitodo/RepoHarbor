@@ -1,6 +1,6 @@
 use crate::backup::{
-    check_custom_target_needs_backup, perform_backup_custom_target_with_progress,
-    perform_backup_single_with_progress, resolve_custom_target_dest_root,
+    backup_custom_target, check_custom_target_needs_backup, perform_backup_single_with_progress,
+    repo_sync_needed, resolve_custom_target_dest_root, resolved_path,
 };
 use crate::config;
 use crate::github::fetch_github_repositories;
@@ -10,15 +10,151 @@ use crate::models::{
     GitHubRepo, LocalRepo, MatchedRepo, RepositoryList,
 };
 use crate::repo_storage::{available_backups, bind_backup, recorded_folder};
+use crate::retention::{self, RetentionChange, RetentionPreview};
 use crate::scanner::scan_local_repositories_with_cache;
 use crate::state::{load_backup_state, lock_repository_destination, save_backup_state};
-use std::collections::HashMap;
+use crate::sync::{retirement_parent, SyncPreview};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tauri::Emitter;
 
 static BACKUP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SYNC_ANSWERS: OnceLock<Mutex<HashMap<String, mpsc::Sender<bool>>>> = OnceLock::new();
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncPrompt<'a> {
+    request_id: &'a str,
+    #[serde(flatten)]
+    preview: &'a SyncPreview,
+}
+
+fn confirm_sync(app: &tauri::AppHandle, preview: SyncPreview) -> Result<(), String> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = mpsc::channel();
+    let pending = SYNC_ANSWERS.get_or_init(|| Mutex::new(HashMap::new()));
+    pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(request_id.clone(), tx);
+    let response = app
+        .emit(
+            "sync-preview",
+            SyncPrompt {
+                request_id: &request_id,
+                preview: &preview,
+            },
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|_| {
+            rx.recv_timeout(Duration::from_secs(900))
+                .map_err(|_| "同期の確認がタイムアウトしました。".to_owned())
+        });
+    pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&request_id);
+    if response? {
+        Ok(())
+    } else {
+        Err(crate::sync::CANCELLED.into())
+    }
+}
+
+#[tauri::command]
+pub fn answer_sync_preview(request_id: String, approved: bool) -> Result<(), String> {
+    let sender = SYNC_ANSWERS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&request_id)
+        .ok_or("同期の確認は既に終了しています。")?;
+    sender.send(approved).map_err(|e| e.to_string())
+}
+
+fn apply_repo_policy(config: &AppConfig, repo: &mut MatchedRepo) {
+    let policy = config.repo_backup_policies.get(&repo.id);
+    repo.sync_deletions = policy.is_none_or(|policy| policy.sync_deletions);
+    repo.sync_revision = policy.map(|policy| policy.revision.clone());
+}
+
+#[tauri::command]
+pub fn save_repo_backup_policy(
+    app_handle: tauri::AppHandle,
+    id: String,
+    sync_deletions: bool,
+) -> Result<(), String> {
+    config::save_repo_backup_policy(&app_handle, id, sync_deletions)
+}
+
+fn custom_output_paths(target: &CustomBackupTarget, backup_dest: &str) -> Vec<PathBuf> {
+    let Some(directory) = resolve_custom_target_dest_root(target, backup_dest) else {
+        return Vec::new();
+    };
+    if target.is_directory {
+        return vec![directory];
+    }
+    let sources = if target.source_paths.is_empty() {
+        std::slice::from_ref(&target.path)
+    } else {
+        &target.source_paths
+    };
+    sources
+        .iter()
+        .enumerate()
+        .filter_map(|(i, source)| {
+            let name = target
+                .source_names
+                .get(i)
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| name.as_ref())
+                .or_else(|| Path::new(source).file_name())?;
+            Some(directory.join(name))
+        })
+        .collect()
+}
+
+fn check_exclusive_sync_destination(
+    base: &Path,
+    destination: &Path,
+    custom_id: Option<&str>,
+    registered: &[CustomBackupTarget],
+    backup_dest: &str,
+) -> Result<(), String> {
+    crate::sync::validate_destination(base, destination)?;
+    let root = resolved_path(destination).map_err(|e| e.to_string())?;
+    let retired = resolved_path(&retirement_parent(destination)?).map_err(|e| e.to_string())?;
+    let mut others: Vec<_> = registered
+        .iter()
+        .filter(|target| Some(target.id.as_str()) != custom_id)
+        .flat_map(|target| custom_output_paths(target, backup_dest))
+        .collect();
+    if custom_id.is_some() && !backup_dest.trim().is_empty() && Path::new(backup_dest).is_dir() {
+        others.extend(
+            ["Repositories", "GitMirror", "Config", "Logs"]
+                .map(|name| Path::new(backup_dest).join(name)),
+        );
+    }
+    for other in others {
+        let other = resolved_path(&other).map_err(|e| e.to_string())?;
+        if other.starts_with(&root)
+            || root.starts_with(&other)
+            || other.starts_with(&retired)
+            || retired.starts_with(&other)
+        {
+            return Err(format!(
+                "他のバックアップと保存先が重なっています: {}",
+                other.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn backup_lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     BACKUP_LOCK
@@ -33,8 +169,38 @@ pub fn get_config(app_handle: tauri::AppHandle) -> Result<AppConfig, String> {
 }
 
 #[tauri::command]
-pub fn save_app_config(app_handle: tauri::AppHandle, config: AppConfig) -> Result<(), String> {
-    config::save_settings(&app_handle, config)
+pub async fn save_app_config(
+    app_handle: tauri::AppHandle,
+    config: AppConfig,
+    retention_change: Option<RetentionChange>,
+) -> Result<AppConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = retention_change
+            .as_ref()
+            .map(|_| {
+                BACKUP_LOCK
+                    .get_or_init(|| Mutex::new(()))
+                    .try_lock()
+                    .map_err(|_| "バックアップの完了後に保管設定を変更してください。".to_owned())
+            })
+            .transpose()?;
+        config::save_settings(&app_handle, config, retention_change)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn preview_retired_retention(
+    app_handle: tauri::AppHandle,
+    backup_dest: String,
+) -> Result<RetentionPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = config::load_config(&app_handle)?;
+        Ok(retention::preview(&config, &backup_dest))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -97,14 +263,31 @@ pub async fn match_repository_list(
 ) -> Result<RepositoryList, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let backup_state = load_backup_state(&app_handle, &backup_dest)?;
-        let repos = match_with_excludes(
+        let config = config::load_config(&app_handle)?;
+        let excludes = custom_excludes
+            .as_deref()
+            .unwrap_or(&config.custom_exclude_patterns);
+        let mut repos = match_with_excludes(
             &github_repos,
             &local_repos,
             &backup_state,
             Some(&backup_dest),
-            custom_excludes.as_deref().unwrap_or_default(),
+            excludes,
             check_local_files.unwrap_or(true),
         );
+        for repo in &mut repos {
+            apply_repo_policy(&config, repo);
+            if repo.sync_deletions && !repo.needs_backup && Path::new(&backup_dest).is_dir() {
+                let needed = repo_sync_needed(
+                    repo,
+                    Path::new(&backup_dest),
+                    backup_state.get(&repo.id),
+                    excludes,
+                    check_local_files.unwrap_or(true),
+                );
+                repo.set_needs_backup(needed);
+            }
+        }
         Ok(RepositoryList {
             repos,
             available_backups: available_backups(&backup_state, &local_repos),
@@ -179,11 +362,14 @@ pub async fn backup_targets(
             ));
         }
         let config = config::load_config(&app_handle)?;
+        let confirm = |preview| confirm_sync(&app_handle, preview);
         let mut progress = BackupProgressPayload {
             total_repos: repos.len() + targets.len(),
             ..Default::default()
         };
         let mut results = Vec::with_capacity(progress.total_repos);
+        let mut cleaned = HashSet::new();
+        let global = (!backup_dest.trim().is_empty()).then(|| Path::new(backup_dest.trim()));
         if !repos.is_empty() {
             let _destination = lock_repository_destination(Path::new(&backup_dest))?;
             let mut state = load_backup_state(&app_handle, &backup_dest)?;
@@ -202,6 +388,7 @@ pub async fn backup_targets(
                 progress.current_id.clone_from(&repo.id);
                 let choice = choices.as_ref().and_then(|c| c.get(&repo.id));
                 let mut updated = repo.clone();
+                apply_repo_policy(&config, &mut updated);
                 let binding = if repo
                     .local_path
                     .as_ref()
@@ -228,31 +415,72 @@ pub async fn backup_targets(
                                 .and_then(recorded_folder)
                                 .map(str::to_owned);
                         }
-                        perform_backup_single_with_progress(
-                            &updated,
-                            &backup_dest,
-                            excludes,
-                            config.github_token.as_deref(),
-                            &mut state,
-                            |step, checked, skipped, copied, bytes| {
-                                let _ = app_handle.emit(
-                                    "backup-progress",
-                                    BackupProgressPayload {
-                                        step: step.to_owned(),
-                                        files_checked: progress.files_checked + checked,
-                                        files_skipped: progress.files_skipped + skipped,
-                                        files_copied: progress.files_copied + copied,
-                                        bytes_transferred: progress.bytes_transferred + bytes,
-                                        ..progress.clone()
+                        let validation = if updated.sync_deletions {
+                            let paths = output_paths(
+                                &updated,
+                                Path::new(&backup_dest),
+                                state.get(&repo.id),
+                            )
+                            .ok_or("同期先を特定できません。".to_string());
+                            paths.and_then(|(worktree, mirror)| {
+                                check_exclusive_sync_destination(
+                                    Path::new(&backup_dest),
+                                    if updated.local_path.is_some() {
+                                        &worktree
+                                    } else {
+                                        &mirror
                                     },
-                                );
-                            },
-                        )
+                                    None,
+                                    &config.custom_targets,
+                                    &backup_dest,
+                                )
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(message) = validation {
+                            BackupResult {
+                                repo_name: repo.name.clone(),
+                                target_type: "GitRepo".into(),
+                                timestamp: chrono::Local::now().to_rfc3339(),
+                                message,
+                                ..Default::default()
+                            }
+                        } else {
+                            perform_backup_single_with_progress(
+                                &updated,
+                                &backup_dest,
+                                excludes,
+                                config.github_token.as_deref(),
+                                &mut state,
+                                &confirm,
+                                |step, checked, skipped, copied, bytes| {
+                                    let _ = app_handle.emit(
+                                        "backup-progress",
+                                        BackupProgressPayload {
+                                            step: step.to_owned(),
+                                            files_checked: progress.files_checked + checked,
+                                            files_skipped: progress.files_skipped + skipped,
+                                            files_copied: progress.files_copied + copied,
+                                            bytes_transferred: progress.bytes_transferred + bytes,
+                                            ..progress.clone()
+                                        },
+                                    );
+                                },
+                            )
+                        }
                     }
                 };
                 if res.success && !res.skipped {
                     save_backup_state(&app_handle, &backup_dest, &state)?;
                 }
+                retention::after_success(
+                    &config.retired_retention,
+                    &mut cleaned,
+                    Path::new(&backup_dest),
+                    global,
+                    &mut res,
+                );
                 let entry = state.get(&repo.id);
                 updated.set_needs_backup(!res.success);
                 updated.backup_folder = entry
@@ -288,32 +516,87 @@ pub async fn backup_targets(
             }
         }
         for target in &mut targets {
+            if let Some(saved) = config
+                .custom_targets
+                .iter()
+                .find(|saved| saved.id == target.id)
+            {
+                target.clone_from(saved);
+            } else {
+                target.sync_deletions = false;
+                target.sync_scope = None;
+            }
             progress.current_index += 1;
             progress.current_repo.clone_from(&target.name);
             progress.current_id.clone_from(&target.id);
-            let mut res = perform_backup_custom_target_with_progress(
-                target,
-                &backup_dest,
-                &config.custom_exclude_patterns,
-                |step, checked, skipped, copied, bytes| {
-                    let _ = app_handle.emit(
-                        "backup-progress",
-                        BackupProgressPayload {
-                            step: step.to_owned(),
-                            files_checked: progress.files_checked + checked,
-                            files_skipped: progress.files_skipped + skipped,
-                            files_copied: progress.files_copied + copied,
-                            bytes_transferred: progress.bytes_transferred + bytes,
-                            ..progress.clone()
-                        },
-                    );
-                },
-            );
-            if !res.success {
+            let validation = if target.is_directory && target.sync_deletions {
+                let base = target
+                    .custom_destination
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or(backup_dest.trim());
+                resolve_custom_target_dest_root(target, &backup_dest)
+                    .ok_or("同期先を特定できません。".to_string())
+                    .and_then(|path| {
+                        check_exclusive_sync_destination(
+                            Path::new(base),
+                            &path,
+                            Some(&target.id),
+                            &config.custom_targets,
+                            &backup_dest,
+                        )
+                    })
+            } else {
+                Ok(())
+            };
+            let mut res = if let Err(message) = validation {
+                BackupResult {
+                    repo_name: target.name.clone(),
+                    target_type: "CustomTarget".into(),
+                    timestamp: chrono::Local::now().to_rfc3339(),
+                    message,
+                    ..Default::default()
+                }
+            } else {
+                backup_custom_target(
+                    target,
+                    &backup_dest,
+                    &config.custom_exclude_patterns,
+                    &confirm,
+                    |step, checked, skipped, copied, bytes| {
+                        let _ = app_handle.emit(
+                            "backup-progress",
+                            BackupProgressPayload {
+                                step: step.to_owned(),
+                                files_checked: progress.files_checked + checked,
+                                files_skipped: progress.files_skipped + skipped,
+                                files_copied: progress.files_copied + copied,
+                                bytes_transferred: progress.bytes_transferred + bytes,
+                                ..progress.clone()
+                            },
+                        );
+                    },
+                )
+            };
+            if !res.success && !res.cancelled {
                 target.needs_backup = true;
                 target.last_status = Some("Failed".into());
             }
             res.updated_target = config::save_target_result(&app_handle, target)?;
+            let base = target
+                .custom_destination
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .unwrap_or(backup_dest.trim());
+            retention::after_success(
+                &config.retired_retention,
+                &mut cleaned,
+                Path::new(base),
+                global,
+                &mut res,
+            );
             finish_target(&app_handle, &mut progress, res, &mut results);
         }
         progress.is_finished = true;
@@ -336,7 +619,9 @@ fn finish_target(
     results: &mut Vec<BackupResult>,
 ) {
     progress.record(&result);
-    let step = if result.success {
+    let step = if result.cancelled {
+        "同期をキャンセル"
+    } else if result.success {
         "保存完了"
     } else {
         "失敗"

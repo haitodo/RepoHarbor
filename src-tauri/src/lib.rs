@@ -5,8 +5,10 @@ pub mod github;
 pub mod matcher;
 pub mod models;
 mod repo_storage;
+pub mod retention;
 pub mod scanner;
 pub mod state;
+mod sync;
 
 use commands::*;
 
@@ -18,6 +20,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_app_config,
+            preview_retired_retention,
+            save_repo_backup_policy,
             get_local_cache,
             scan_local,
             fetch_github,
@@ -26,6 +30,7 @@ pub fn run() {
             backup_single_repo,
             backup_batch,
             backup_targets,
+            answer_sync_preview,
             open_in_explorer,
             open_external_url,
             read_recent_logs,

@@ -7,6 +7,7 @@
   import Header from '#lib/components/Header.svelte';
   import RepoList from '#lib/components/RepoList.svelte';
   import BackupLinkDialog from '#lib/components/BackupLinkDialog.svelte';
+  import SyncPreviewDialog from '#lib/components/SyncPreviewDialog.svelte';
   import SettingsModal from '#lib/components/SettingsModal.svelte';
   import TargetEditModal from '#lib/components/TargetEditModal.svelte';
   import LogViewerModal from '#lib/components/LogViewerModal.svelte';
@@ -18,7 +19,7 @@
     GitHubRepo, 
     BackupResult, 
     BackupProgressPayload,
-    CustomBackupTarget, BackupChoice, ExistingBackup, RepositoryList
+    CustomBackupTarget, BackupChoice, ExistingBackup, RepositoryList, SyncPreview, RetentionChange
   } from '#lib/types.ts';
   import '../app.css';
 
@@ -38,6 +39,8 @@
   let matchedRepos: MatchedRepo[] = [];
   let availableBackups: ExistingBackup[] = [];
   let backupPrompt: { repo: MatchedRepo; backups: ExistingBackup[]; resolve: (choice: BackupChoice | null) => void } | null = null;
+  let syncPreview: SyncPreview | null = null;
+  let isSavingRepoPolicy = false;
   let customTargets: CustomBackupTarget[] = [];
   let logs: string[] = [];
 
@@ -86,6 +89,7 @@
   let runDestination = '';
   const completedIds = new Set<string>();
   let unlistenProgress: UnlistenFn | null = null;
+  let unlistenSyncPreview: UnlistenFn | null = null;
 
   function showToast(msg: string, type: 'success' | 'error' | 'info' = 'info') {
     toastMessage = msg;
@@ -110,12 +114,16 @@
   }
 
   onMount(async () => {
-    unlistenProgress = await listen<BackupProgressPayload>('backup-progress', (event) => {
+    [unlistenProgress, unlistenSyncPreview] = await Promise.all([
+      listen<BackupProgressPayload>('backup-progress', (event) => {
       if (event.payload.completed) applyBackupResults([event.payload.completed]);
+      if (event.payload.completed || event.payload.isFinished) syncPreview = null;
       backupProgress = event.payload;
-    });
+      }),
+      listen<SyncPreview>('sync-preview', (event) => { syncPreview = event.payload; })
+    ]);
 
-    if (disposed) { unlistenProgress(); return; }
+    if (disposed) { unlistenProgress(); unlistenSyncPreview(); return; }
     if (!await loadSettings()) return;
     await loadLocalCache();
 
@@ -131,6 +139,8 @@
     if (unlistenProgress) {
       unlistenProgress();
     }
+    unlistenSyncPreview?.();
+    if (syncPreview) void invoke('answer_sync_preview', { requestId: syncPreview.requestId, approved: false }).catch(() => {});
   });
 
   async function loadSettings() {
@@ -174,7 +184,7 @@
     }
   }
 
-  async function saveSettings(newConfig: AppConfig) {
+  async function saveSettings(newConfig: AppConfig, retentionChange?: RetentionChange) {
     const mergedConfig: AppConfig = {
       ...newConfig,
       customTargets: customTargets.length > 0 ? customTargets : (config.customTargets || []),
@@ -184,16 +194,16 @@
       const pathsChanged = JSON.stringify(config.scanPaths) !== JSON.stringify(mergedConfig.scanPaths);
       const githubChanged = config.githubToken !== mergedConfig.githubToken ||
         config.excludeForks !== mergedConfig.excludeForks || config.excludeArchived !== mergedConfig.excludeArchived;
-      await invoke('save_app_config', { config: mergedConfig });
-      config = mergedConfig;
+      config = await invoke<AppConfig>('save_app_config', { config: mergedConfig, retentionChange });
       showToast('設定を保存しました。', 'success');
       const updates = [checkDriveConnected(), checkCustomTargetsStatus()] as Promise<unknown>[];
       if (pathsChanged) updates.push(handleScanLocal(false));
       if (githubChanged && (config.githubToken || githubRepos.length)) updates.push(handleFetchGithub(false));
-      await Promise.all(updates);
-      await rematch();
+      void Promise.all(updates).then(() => rematch());
+      return true;
     } catch (e) {
       showToast(`設定保存エラー: ${e}`, 'error');
+      return false;
     }
   }
 
@@ -346,8 +356,33 @@
     backupPrompt = null;
   }
 
+  async function answerSyncPreview(approved: boolean) {
+    if (!syncPreview) return;
+    const { requestId } = syncPreview;
+    syncPreview = null;
+    try {
+      await invoke('answer_sync_preview', { requestId, approved });
+    } catch (e) {
+      showToast(`同期の確認に失敗しました: ${e}`, 'error');
+    }
+  }
+
+  async function handleChangeRepoSync(repo: MatchedRepo, syncDeletions: boolean) {
+    if (isBackingUp || isSavingRepoPolicy || repo.syncDeletions === syncDeletions) return;
+    isSavingRepoPolicy = true;
+    try {
+      await invoke('save_repo_backup_policy', { id: repo.id, syncDeletions });
+      matchedRepos = matchedRepos.map(row => row.id === repo.id ? { ...row, syncDeletions } : row);
+      await rematch();
+    } catch (e) {
+      showToast(`バックアップ方式の保存に失敗しました: ${e}`, 'error');
+    } finally {
+      isSavingRepoPolicy = false;
+    }
+  }
+
   async function beginBackup(needsGlobal: boolean) {
-    if (isBackingUp || isCheckingBackup) return false;
+    if (isBackingUp || isCheckingBackup || isSavingRepoPolicy) return false;
     if (needsGlobal && !config.backupDestination.trim()) {
       showToast('設定画面で共通バックアップ保存先を指定してください。', 'error');
       isSettingsOpen = true;
@@ -388,10 +423,14 @@
       });
 
       applyBackupResults([res]);
-      if (res.skipped) {
-        showToast(`${repo.name} は既に最新のためスキップしました。`, 'info');
+      if (res.cancelled) {
+        showToast(`${repo.name}: ${res.message}`, 'info');
+      } else if (res.skipped) {
+        showToast(`${repo.name} は既に最新です。${expirySummary(res.expiredRetirements)}`, 'info');
       } else if (res.success) {
-        showToast(`${repo.name} のバックアップが完了しました。${res.sourceFilesCopied > 0 ? `(${res.sourceFilesCopied}件更新)` : ''}`, 'success');
+        const message = repo.syncDeletions ? `${repo.name}: ${res.message}` :
+          `${repo.name} のバックアップが完了しました。${res.sourceFilesCopied > 0 ? `(${res.sourceFilesCopied}件更新)` : ''}`;
+        showToast(message + expirySummary(res.expiredRetirements), 'success');
       } else {
         showToast(`${repo.name} バックアップ失敗: ${res.message}`, 'error');
       }
@@ -489,10 +528,14 @@
       });
       applyBackupResults([res]);
 
-      if (res.skipped) {
-        showToast(`${target.name}: 差分なし（全件スキップ）。`, 'info');
+      if (res.cancelled) {
+        showToast(`${target.name}: ${res.message}`, 'info');
+      } else if (res.skipped) {
+        showToast(`${target.name}: 差分なし。${expirySummary(res.expiredRetirements)}`, 'info');
       } else if (res.success) {
-        showToast(`${target.name} の差分バックアップ完了！ (${res.sourceFilesCopied}件更新 / ${res.filesSkipped || 0}件スキップ)`, 'success');
+        const message = target.syncDeletions ? `${target.name}: ${res.message}` :
+          `${target.name} の差分バックアップ完了！ (${res.sourceFilesCopied}件更新 / ${res.filesSkipped || 0}件スキップ)`;
+        showToast(message + expirySummary(res.expiredRetirements), 'success');
       } else {
         showToast(`${target.name} バックアップ失敗: ${res.message}`, 'error');
       }
@@ -505,7 +548,7 @@
   }
 
   async function handleBackupAll() {
-    if (isScanningLocal || isCheckingStatus || isCheckingBackup || isBackingUp) return;
+    if (isScanningLocal || isCheckingStatus || isCheckingBackup || isBackingUp || isSavingRepoPolicy) return;
     isCheckingBackup = true;
     try {
       const [scanned] = await Promise.all([
@@ -518,7 +561,8 @@
       if (githubMatchPending) void rematch();
     }
     // Local sources are compared with the destination as they are backed up.
-    const targetRepos = matchedRepos.filter(r => r.needsBackup || (r.localPath && r.localGitStatus !== 'Offline'));
+    const targetRepos = matchedRepos.filter(r => r.needsBackup || (r.localPath
+      ? r.localGitStatus !== 'Offline' : r.syncDeletions));
     const targetCustoms = customTargets.filter(t => t.enabled);
     const totalCount = targetRepos.length + targetCustoms.length;
 
@@ -564,13 +608,18 @@
       });
       applyBackupResults(results);
       const totalSkipped = results.filter(r => r.skipped).length;
-      const totalFailed = results.filter(r => !r.success).length;
-      const totalSuccess = results.length - totalSkipped - totalFailed;
+      const totalCancelled = results.filter(r => r.cancelled).length;
+      const totalFailed = results.filter(r => !r.success && !r.cancelled).length;
+      const totalSuccess = results.length - totalSkipped - totalFailed - totalCancelled;
+      const totalRetired = results.reduce((total, result) => total + (result.retiredEntries ?? 0), 0);
+      const totalExpired = results.reduce((total, result) => total + (result.expiredRetirements ?? 0), 0);
 
       let msg = `選択 ${totalCount} 件中 ${totalSuccess} 件差分保存完了`;
       if (totalSkipped > 0) msg += ` (${totalSkipped} 件スキップ)`;
       if (totalFailed > 0) msg += ` [${totalFailed} 件失敗]`;
-      showToast(msg, totalFailed > 0 ? 'error' : 'success');
+      if (totalCancelled > 0) msg += `（${totalCancelled} 件キャンセル）`;
+      if (totalRetired > 0) msg += `（${totalRetired} 項目を退避）`;
+      showToast(msg + expirySummary(totalExpired), totalFailed > 0 ? 'error' : 'success');
       if (selectedRepos.length && (totalFailed || Object.values(choices).some(c => c.kind === 'existing'))) void rematch();
 
     } catch (e) {
@@ -581,6 +630,10 @@
     } finally {
       isBackingUp = false;
     }
+  }
+
+  function expirySummary(count = 0) {
+    return count ? ` 期限切れの退避分を${count}件削除しました。` : '';
   }
 
   async function handleOpenExplorer(path: string) {
@@ -632,6 +685,7 @@
       onViewModeChange={handleViewModeChange}
       onBackupSingle={handleBackupSingle}
       onLinkBackup={(repo) => handleBackupSingle(repo, true)}
+      onChangeSync={handleChangeRepoSync}
       hasAvailableBackups={availableBackups.length > 0}
       onBackupSelected={(repos) => handleBackupSelectedUnified(repos, [])}
       onBackupCustomTarget={handleBackupSingleCustomTarget}
@@ -671,6 +725,10 @@
     {#key backupPrompt.repo.id}
       <BackupLinkDialog repo={backupPrompt.repo} backups={backupPrompt.backups} onChoose={closeBackupPrompt}/>
     {/key}
+  {/if}
+
+  {#if syncPreview}
+    <SyncPreviewDialog preview={syncPreview} onChoose={answerSyncPreview}/>
   {/if}
 
   {#if isSettingsOpen}

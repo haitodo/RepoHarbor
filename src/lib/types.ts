@@ -3,6 +3,7 @@ export interface CustomBackupTarget {
     name: string;
     path: string;
     isDirectory: boolean;
+    syncDeletions?: boolean;
     category: string;
     description?: string;
     enabled: boolean;
@@ -43,6 +44,17 @@ export interface AppConfig {
     viewMode?: 'grid' | 'compact' | 'table';
     customTargets?: CustomBackupTarget[];
     userCategories?: string[];
+    retiredRetention?: { days: number | null; startedAt: string | null };
+}
+
+export interface RetentionChange {
+    days: number | null;
+    confirmedArchives?: string[];
+}
+
+export interface RetentionPreview {
+    archives: { id: string; path: string; items: string[] }[];
+    unavailable: string[];
 }
 
 export interface LocalRepo {
@@ -86,6 +98,7 @@ export type SourceType = 'Local' | 'GitHub' | 'Both';
 
 export interface MatchedRepo {
     id: string;
+    syncDeletions: boolean;
     name: string;
     owner?: string;
     localPath?: string;
@@ -136,14 +149,24 @@ export interface BackupResult {
     updatedTarget?: CustomBackupTarget;
     success: boolean;
     skipped: boolean;
+    cancelled?: boolean;
     message: string;
     sourceFilesCopied: number;
+    retiredEntries?: number;
+    expiredRetirements?: number;
     bundleCreated: boolean;
     timestamp: string;
     targetType?: string; // "GitRepo" | "CustomTarget"
     filesChecked?: number;
     filesSkipped?: number;
     bytesTransferred?: number;
+}
+
+export interface SyncPreview {
+    requestId: string;
+    name: string;
+    destination: string;
+    items: string[];
 }
 
 export interface BackupProgressPayload {

@@ -180,6 +180,7 @@ pub fn bind_backup(
             let mut entry = state.remove(&candidate.state_key).unwrap();
             entry.worktree_version = None;
             entry.refs_version = None;
+            entry.sync_scope = None;
             entry
         }
         None if available.iter().any(|c| c.suggested_for.contains(&repo.id)) => {

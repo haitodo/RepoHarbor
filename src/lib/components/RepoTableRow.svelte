@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RepoBackupMode from './RepoBackupMode.svelte';
   import { 
     Folder, 
     Lock, 
@@ -27,6 +28,7 @@
   export let activeId: string | null = null;
   export let canLink: boolean;
   export let onLinkBackup: (repo: MatchedRepo) => void;
+  export let onChangeSync: (repo: MatchedRepo, enabled: boolean) => void;
   export let activeStep: string | null = null;
 
   $: isCurrentProcessing = activeId === repo.id;
@@ -115,6 +117,8 @@
         {#if repo.isArchived}<span title="Archived Repository"><Archive size={10} /></span>{/if}
       </span>
     </div>
+    <RepoBackupMode name={repo.name} syncDeletions={repo.syncDeletions} disabled={isBackingUp}
+      onChange={(enabled) => onChangeSync(repo, enabled)}/>
     <div class="compact-backup-status"><RepoBackupStatus {repo} /></div>
   </td>
 

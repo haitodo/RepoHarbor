@@ -91,6 +91,7 @@
     </div>
 
     <div class="badges">
+      <span class="badge">{target.isDirectory && target.syncDeletions ? '削除を反映する' : '削除を反映しない'}</span>
       {#if isCurrentProcessing}
         <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
           <RefreshCw size={10} class="spin" />

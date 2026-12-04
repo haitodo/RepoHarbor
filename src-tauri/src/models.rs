@@ -21,6 +21,10 @@ pub struct CustomBackupTarget {
     pub name: String,
     pub path: String,
     pub is_directory: bool,
+    #[serde(default)]
+    pub sync_deletions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_scope: Option<String>,
     #[serde(default = "default_category")]
     pub category: String, // "Documents", "Configs", "Projects", "Media", "Other", etc.
     #[serde(default)]
@@ -90,6 +94,10 @@ pub struct AppConfig {
     /// 登録済みのカスタムファイル・フォルダ対象一覧
     #[serde(default)]
     pub custom_targets: Vec<CustomBackupTarget>,
+    #[serde(default)]
+    pub repo_backup_policies: HashMap<String, RepoBackupPolicy>,
+    #[serde(default)]
+    pub retired_retention: crate::retention::RetentionPolicy,
     /// ユーザーが定義・編集したカテゴリ一覧
     #[serde(default = "default_user_categories")]
     pub user_categories: Vec<String>,
@@ -135,6 +143,8 @@ impl Default for AppConfig {
             ],
             view_mode: "grid".to_string(),
             custom_targets: Vec::new(),
+            repo_backup_policies: HashMap::new(),
+            retired_retention: Default::default(),
             user_categories: default_user_categories(),
         }
     }
@@ -207,6 +217,10 @@ pub enum SourceType {
 #[serde(rename_all = "camelCase")]
 pub struct MatchedRepo {
     pub id: String,
+    #[serde(default = "default_true")]
+    pub sync_deletions: bool,
+    #[serde(default)]
+    pub sync_revision: Option<String>,
     pub name: String,
     pub owner: Option<String>,
     pub local_path: Option<String>,
@@ -227,6 +241,13 @@ pub struct MatchedRepo {
     /// 保存先に記録されたローカル作業コピーの固定フォルダ名。
     #[serde(default)]
     pub backup_folder: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoBackupPolicy {
+    pub sync_deletions: bool,
+    pub revision: String,
 }
 
 impl MatchedRepo {
@@ -292,6 +313,8 @@ pub struct BackupStateEntry {
     pub refs_version: Option<String>,
     #[serde(default)]
     pub excludes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_scope: Option<String>,
 }
 
 /// `backup_state.json` 全体のデータ構造
@@ -310,8 +333,14 @@ pub struct BackupResult {
     pub updated_target: Option<CustomBackupTarget>,
     pub success: bool,
     pub skipped: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub message: String,
     pub source_files_copied: usize,
+    #[serde(default)]
+    pub retired_entries: usize,
+    #[serde(default)]
+    pub expired_retirements: usize,
     pub bundle_created: bool,
     pub timestamp: String,
     #[serde(default)]
@@ -326,7 +355,7 @@ pub struct BackupResult {
 
 impl BackupProgressPayload {
     pub fn record(&mut self, result: &BackupResult) {
-        if result.skipped {
+        if result.skipped || result.cancelled {
             self.skipped_count += 1;
         } else if result.success {
             self.success_count += 1;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RepoBackupMode from './RepoBackupMode.svelte';
   import { 
     Folder, 
     Lock, 
@@ -27,6 +28,7 @@
   export let activeId: string | null = null;
   export let canLink: boolean;
   export let onLinkBackup: (repo: MatchedRepo) => void;
+  export let onChangeSync: (repo: MatchedRepo, enabled: boolean) => void;
   export let activeStep: string | null = null;
   export let compact: boolean = false;
 
@@ -82,6 +84,8 @@
     </div>
 
     <div class="badges">
+      <RepoBackupMode name={repo.name} syncDeletions={repo.syncDeletions} disabled={isBackingUp}
+        onChange={(enabled) => onChangeSync(repo, enabled)}/>
       {#if isCurrentProcessing}
         <span class="badge badge-processing" title={activeStep || 'バックアップ中'}>
           <RefreshCw size={10} class="spin" />
