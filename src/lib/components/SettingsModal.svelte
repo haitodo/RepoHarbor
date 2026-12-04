@@ -242,7 +242,7 @@
             <input type="checkbox" bind:checked={localConfig.compareFileContents} />
             <span>バックアップ実行時にファイルの内容も毎回照合する</span>
           </label>
-          <p class="section-desc">Windowsでは、利用可能なNTFS変更ジャーナルでフォルダーの変更を追跡します。それ以外はサイズと更新日時を確認します。この設定を有効にすると、サイズと更新日時が一致するファイルも毎回読み取って照合します。</p>
+          <p class="section-desc">通常はサイズ・更新日時と、利用できる場合はNTFS変更ジャーナルを確認します。時刻だけで判定できないファイルは内容を照合し、Windowsで両側の変更を追跡できた間はその結果を再利用します。この設定を有効にすると、照合済みのファイルも毎回読み取ります。</p>
         </div>
 
         <div class="section">

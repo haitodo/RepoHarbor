@@ -1061,7 +1061,7 @@ pub(crate) fn timestamps_need_copy(
         // Git の変更情報、引き継ぎ、秒単位の時刻では、メタデータの一致だけに頼らない。
         return (matches!(check, ContentCheck::MatchingTimestamps)
             || dest_nanos == 0 && matches!(check, ContentCheck::AmbiguousTimestamps))
-            && !same_file_contents(src, dest).unwrap_or(false);
+            && !contents_match(src, dest, check).unwrap_or(false);
     }
     let difference = s.duration_since(d).unwrap_or_else(|e| e.duration());
     if difference.as_secs() >= 2 {
@@ -1078,13 +1078,31 @@ pub(crate) fn timestamps_need_copy(
             return true;
         }
     }
-    !matches!(check, ContentCheck::MetadataOnly) && !same_file_contents(src, dest).unwrap_or(false)
+    !matches!(check, ContentCheck::MetadataOnly)
+        && !contents_match(src, dest, check).unwrap_or(false)
 }
 
-fn same_file_contents(src: &Path, dest: &Path) -> io::Result<bool> {
+fn contents_match(src: &Path, dest: &Path, check: ContentCheck) -> io::Result<bool> {
+    let source_file = fs::File::open(src)?;
+    let saved_file = fs::File::open(dest)?;
+    #[cfg(windows)]
+    if matches!(check, ContentCheck::AmbiguousTimestamps) {
+        return crate::content_cache::equal(src, dest, &source_file, &saved_file);
+    }
+    #[cfg(not(windows))]
+    let _ = check;
+    compare_open_files(&source_file, &saved_file)
+}
+
+#[cfg(all(test, windows))]
+thread_local! { static BODY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+pub(crate) fn compare_open_files(source: &fs::File, saved: &fs::File) -> io::Result<bool> {
     use std::io::{BufRead, BufReader};
-    let mut a = BufReader::new(fs::File::open(src)?);
-    let mut b = BufReader::new(fs::File::open(dest)?);
+    #[cfg(all(test, windows))]
+    BODY_COMPARISONS.set(BODY_COMPARISONS.get() + 1);
+    let mut a = BufReader::new(source);
+    let mut b = BufReader::new(saved);
     loop {
         let left = a.fill_buf()?;
         let right = b.fill_buf()?;
@@ -1996,6 +2014,8 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
+    #[cfg(windows)]
+    mod content_cache;
     #[cfg(windows)]
     mod ntfs;
     mod timing;

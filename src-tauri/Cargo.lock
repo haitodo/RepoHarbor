@@ -3235,6 +3235,7 @@ dependencies = [
  "chrono",
  "filetime",
  "glob",
+ "indexmap 2.14.2",
  "rayon",
  "reqwest",
  "rfd",

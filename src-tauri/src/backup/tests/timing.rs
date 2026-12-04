@@ -2,6 +2,64 @@ use super::*;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+// Exercise the additive backup's actual file selection and comparison policy. Do not
+// call backup_custom_target here: differences must only be counted on a live backup.
+#[cfg(windows)]
+#[test]
+#[ignore = "read-only timing of preexisting targets named in REPOHARBOR_MEASURE_TARGETS"]
+fn time_existing_folder_comparisons() {
+    let names = std::env::var("REPOHARBOR_MEASURE_TARGETS").unwrap();
+    let config = PathBuf::from(std::env::var_os("APPDATA").unwrap())
+        .join("com.mogfc.repoharbor/config.json");
+    let cfg: crate::models::AppConfig = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert!(!cfg.compare_file_contents);
+    let targets: Vec<_> = names
+        .split(',')
+        .map(|name| {
+            cfg.custom_targets
+                .iter()
+                .find(|t| t.name == name && t.is_directory && !t.sync_deletions)
+                .unwrap()
+        })
+        .collect();
+    for round in 0..6 {
+        for target in &targets {
+            let dest = resolve_custom_target_dest_root(target, &cfg.backup_destination).unwrap();
+            assert!(dest.is_dir());
+            let mut listing = DestinationFiles::default();
+            let (mut files, mut changes) = (0, 0);
+            BODY_COMPARISONS.set(0);
+            let start = Instant::now();
+            visit_custom_files(
+                target,
+                &dest,
+                &cfg.custom_exclude_patterns,
+                |src, dest, meta| {
+                    if meta.is_dir() {
+                        changes += usize::from(!dest.is_dir());
+                    } else {
+                        files += 1;
+                        changes += usize::from(listing.needs_copy(
+                            src,
+                            meta,
+                            dest,
+                            ContentCheck::AmbiguousTimestamps,
+                            true,
+                        ));
+                        if round == 0 && files % 250 == 0 {
+                            eprintln!("{} {files} files in {:?}", target.name, start.elapsed());
+                        }
+                    }
+                    Ok(false)
+                },
+            )
+            .unwrap();
+            eprintln!("{} round={round} files={files} differences={changes} content_comparisons={} time={:?}",
+                target.name, BODY_COMPARISONS.get(), start.elapsed());
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires a local NTFS volume with an active change journal"]

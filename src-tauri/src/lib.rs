@@ -1,6 +1,8 @@
 pub mod backup;
 pub mod commands;
 pub mod config;
+#[cfg(windows)]
+mod content_cache;
 pub mod github;
 mod journal;
 pub mod matcher;
