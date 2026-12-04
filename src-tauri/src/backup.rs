@@ -333,11 +333,11 @@ where
     } else {
         None
     };
-    if unchanged
-        && outputs_exist(repo, dest_path, previous)
-        && local.is_none()
+    if local.is_none()
         && !repo.sync_deletions
+        && unchanged
         && remote_scope.as_deref() == previous_scope
+        && outputs_exist(repo, dest_path, previous)
     {
         on_step("最新状態のためスキップ", 0, 0, 0, 0);
         let result = BackupResult {
@@ -391,6 +391,7 @@ where
     let mut bundle_rel_path = None;
     let mut sync_scope = None;
     let mut sync_changed = false;
+    let mut mirror_current = false;
 
     if let Some(ref local_path_str) = repo.local_path {
         let local_path = Path::new(local_path_str);
@@ -437,6 +438,7 @@ where
                     name: &repo.name,
                     source: local_path,
                     destination: &repos_dir,
+                    managed_destination: options.catalog.is_some(),
                     previous_scope,
                     confirm,
                     revision: repo.sync_revision.as_deref(),
@@ -556,11 +558,16 @@ where
             repo.sync_deletions,
             (remote_scope.as_deref() != previous_scope).then_some((repo.name.as_str(), confirm)),
         ) {
-            Ok((message, retired)) => {
-                result.message = message;
-                result.retired_entries = retired;
+            Ok(update) => {
+                if let Some((message, retired)) = update {
+                    result.message = message;
+                    result.retired_entries = retired;
+                    result.bundle_created = true;
+                } else {
+                    result.message = "リモートとミラーのGit参照がすべて一致しています。".into();
+                    mirror_current = true;
+                }
                 sync_scope = remote_scope;
-                result.bundle_created = true;
                 bundle_rel_path = Some(format!(
                     "GitMirror/{}",
                     history_path.file_name().unwrap().to_string_lossy()
@@ -586,7 +593,7 @@ where
 
     if result.success {
         result.skipped = unchanged
-            && history_current
+            && (history_current || mirror_current)
             && result.source_files_copied == 0
             && !sync_changed
             && sync_scope.as_deref() == previous_scope;
@@ -796,7 +803,7 @@ fn sync_message(outcome: &SyncOutcome) -> String {
     message
 }
 
-pub(crate) fn repo_sync_needed(
+pub(crate) fn repo_files_need_backup(
     repo: &MatchedRepo,
     destination: &Path,
     previous: Option<&BackupStateEntry>,
@@ -804,6 +811,12 @@ pub(crate) fn repo_sync_needed(
     inspect_files: bool,
     catalog: Option<&crate::catalog::Catalog>,
 ) -> bool {
+    if repo.local_git_status.as_deref() == Some("Offline") {
+        return false;
+    }
+    if !repo.sync_deletions && (!inspect_files || repo.local_path.is_none()) {
+        return false;
+    }
     let Some((worktree, mirror)) = output_paths(repo, destination, previous) else {
         return true;
     };
@@ -816,8 +829,14 @@ pub(crate) fn repo_sync_needed(
         )
         .map_or(true, |scope| recorded_scope != Some(scope.as_str()));
     };
-    if repo.local_git_status.as_deref() == Some("Offline") {
-        return false;
+    if !repo.sync_deletions {
+        return check_local_source_needs_backup(
+            source,
+            &worktree,
+            exclusions,
+            (repo.local_git_status.as_deref() == Some("Clean")).then_some(recorded_scope.is_some()),
+            catalog,
+        );
     }
     if sync::folder_scope(source, &worktree, repo.sync_revision.as_deref())
         .map_or(true, |scope| recorded_scope != Some(scope.as_str()))
@@ -1280,11 +1299,16 @@ fn git_output(cmd: &mut Command) -> Result<Vec<u8>, String> {
     }
 }
 
-fn mirror_extras(
+struct MirrorChanges {
+    needs_fetch: bool,
+    extras: Vec<(String, String)>,
+}
+
+fn mirror_changes(
     remote_url: &str,
     mirror: &Path,
     token: Option<&str>,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<MirrorChanges, String> {
     let remote = git_output(
         remote_command(create_silent_command("git"), remote_url, token).args([
             "ls-remote",
@@ -1294,7 +1318,7 @@ fn mirror_extras(
         ]),
     )?;
     let remote = std::str::from_utf8(&remote).map_err(|e| e.to_string())?;
-    let names: HashSet<_> = remote
+    let mut remote_refs: HashMap<_, _> = remote
         .lines()
         .map(|line| {
             line.split_once('\t')
@@ -1303,7 +1327,7 @@ fn mirror_extras(
                         && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
                         && name.starts_with("refs/")
                 })
-                .map(|(_, name)| name)
+                .map(|(oid, name)| (name, oid))
                 .ok_or("リモートの Git 参照一覧を読み取れません。")
         })
         .collect::<Result<_, _>>()?;
@@ -1311,15 +1335,21 @@ fn mirror_extras(
         mirror_command(mirror).args(["for-each-ref", "--format=%(objectname)%09%(refname)"]),
     )?;
     let local = std::str::from_utf8(&local).map_err(|e| e.to_string())?;
-    local
-        .lines()
-        .map(|line| {
-            line.split_once('\t')
-                .ok_or_else(|| "Git の参照一覧を読み取れません。".to_string())
-        })
-        .filter(|row| row.as_ref().map_or(true, |(_, name)| !names.contains(name)))
-        .map(|row| row.map(|(oid, name)| (oid.to_owned(), name.to_owned())))
-        .collect()
+    let mut needs_fetch = false;
+    let mut extras = Vec::new();
+    for line in local.lines() {
+        let (oid, name) = line
+            .split_once('\t')
+            .ok_or("Git の参照一覧を読み取れません。")?;
+        match remote_refs.remove(name) {
+            Some(remote_oid) => needs_fetch |= oid != remote_oid,
+            None => extras.push((oid.to_owned(), name.to_owned())),
+        }
+    }
+    Ok(MirrorChanges {
+        needs_fetch: needs_fetch || !remote_refs.is_empty(),
+        extras,
+    })
 }
 
 fn git_with_input(cmd: &mut Command, input: &str) -> Result<(), String> {
@@ -1353,13 +1383,17 @@ fn sync_remote_mirror(
     token: Option<&str>,
     sync_deletions: bool,
     approval: Option<(&str, &ConfirmSync<'_>)>,
-) -> Result<(String, usize), String> {
+) -> Result<Option<(String, usize)>, String> {
     let existing = mirror_dir.is_dir();
     if existing && sync::is_link(&fs::symlink_metadata(mirror_dir).map_err(|e| e.to_string())?) {
         return Err("Gitミラーの保存先がリンクです。".into());
     }
     let extras = if existing && sync_deletions {
-        mirror_extras(remote_url, mirror_dir, token)?
+        let changes = mirror_changes(remote_url, mirror_dir, token)?;
+        if !changes.needs_fetch && changes.extras.is_empty() && approval.is_none() {
+            return Ok(None);
+        }
+        changes.extras
     } else {
         Vec::new()
     };
@@ -1384,7 +1418,7 @@ fn sync_remote_mirror(
             ]),
         )?;
         if !extras.is_empty() {
-            if mirror_extras(remote_url, mirror_dir, token)? != extras {
+            if mirror_changes(remote_url, mirror_dir, token)?.extras != extras {
                 return Err(
                     "Git参照が変わったため、退避を中止しました。再実行してください。".into(),
                 );
@@ -1408,14 +1442,14 @@ fn sync_remote_mirror(
                 &deletes,
             )
             .map_err(|e| format!("{e} 退避先: {}", retired.display()))?;
-            return Ok((
+            return Ok(Some((
                 format!(
                     "Git参照 {}件を退避しました。 退避先: {}",
                     extras.len(),
                     retired.display()
                 ),
                 extras.len(),
-            ));
+            )));
         }
     } else {
         let parent = mirror_dir.parent().ok_or("ミラーの保存先が無効です。")?;
@@ -1438,7 +1472,7 @@ fn sync_remote_mirror(
             return Err(String::from_utf8_lossy(&output.stderr).to_string());
         }
     }
-    Ok((String::new(), 0))
+    Ok(Some((String::new(), 0)))
 }
 
 /// カスタムターゲットの保存先ディレクトリを決定
@@ -1689,7 +1723,11 @@ fn visit_custom_files(
             }
         };
         let dest = dest_root.join(rel);
-        if dir && fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        // FolderSync validates the entire destination separately from its source inventory.
+        if dir
+            && !target.sync_deletions
+            && fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink())
+        {
             return Err(format!("保存先がリンクです: {}", dest.display()));
         }
         if visit(path, &dest, &metadata)? {
@@ -1841,6 +1879,11 @@ where
             name: &target.name,
             source: Path::new(&target.path),
             destination: &dest_root,
+            managed_destination: options.catalog.is_some()
+                && target
+                    .custom_destination
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty()),
             previous_scope: target.sync_scope.as_deref(),
             confirm,
             revision: None,
@@ -2624,6 +2667,83 @@ mod tests {
     }
 
     #[test]
+    fn repeat_folder_sync_detects_edits_with_identical_size_and_mtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        let base = temp.path().join("backup");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&base).unwrap();
+        let file = src.join("data");
+        let stamp = FileTime::from_unix_time(1_700_000_000, 123_456_700);
+        fs::write(&file, b"old").unwrap();
+        set_file_mtime(&file, stamp).unwrap();
+        let mut target = custom_folder(&src);
+        target.sync_deletions = true;
+        let base = base.to_str().unwrap();
+        let dest = resolve_custom_target_dest_root(&target, base).unwrap();
+        let first =
+            perform_backup_custom_target_with_progress(&mut target, base, &[], |_, _, _, _, _| {});
+        assert!(first.success, "{}", first.message);
+        fs::write(&file, b"new").unwrap();
+        set_file_mtime(&file, stamp).unwrap();
+        let updated = backup_custom_target(
+            &mut target,
+            base,
+            BackupOptions {
+                compare_contents: true,
+                ..Default::default()
+            },
+            &|_| panic!("already confirmed"),
+            |_, _, _, _, _| {},
+        );
+        assert!(updated.success, "{}", updated.message);
+        assert_eq!(updated.source_files_copied, 1);
+        assert_eq!(fs::read(dest.join("data")).unwrap(), b"new");
+        let repeat =
+            perform_backup_custom_target_with_progress(&mut target, base, &[], |_, _, _, _, _| {});
+        assert!(repeat.success && repeat.skipped);
+        assert_eq!(
+            (
+                repeat.files_checked,
+                repeat.files_skipped,
+                repeat.bytes_transferred
+            ),
+            (1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn external_folder_is_rechecked_even_after_its_first_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        fs::create_dir(&src).unwrap();
+        let mut target = custom_folder(&src);
+        target.sync_deletions = true;
+        target.custom_destination = Some(temp.path().display().to_string());
+        let dest = resolve_custom_target_dest_root(&target, "").unwrap();
+        let first =
+            perform_backup_custom_target_with_progress(&mut target, "", &[], |_, _, _, _, _| {});
+        assert!(first.success, "{}", first.message);
+        for i in 0..50 {
+            fs::write(src.join(i.to_string()), b"source").unwrap();
+        }
+        let updated = backup_custom_target(
+            &mut target,
+            "",
+            BackupOptions::default(),
+            &|_| panic!("already confirmed"),
+            |_, checked, _, copied, _| {
+                if checked == 50 && copied == 50 {
+                    fs::write(dest.join("another-writer"), b"preserve").unwrap();
+                }
+            },
+        );
+        assert!(!updated.success);
+        assert_eq!(fs::read(dest.join("another-writer")).unwrap(), b"preserve");
+        assert!(!dest.join("0").exists());
+    }
+
+    #[test]
     fn custom_sync_rechecks_the_source_and_can_replace_a_file_with_a_directory() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -2650,6 +2770,20 @@ mod tests {
         );
         assert!(!unstable.success);
         assert!(dest.join("only-in-backup").is_file());
+        assert!(dest.join("shape").is_file());
+
+        let changed_during_preview = backup_custom_target(
+            &mut target,
+            base,
+            BackupOptions::default(),
+            &|_| {
+                fs::write(dest.join("not-previewed"), b"appeared").unwrap();
+                Ok(())
+            },
+            |_, _, _, _, _| {},
+        );
+        assert!(!changed_during_preview.success);
+        assert_eq!(fs::read(dest.join("not-previewed")).unwrap(), b"appeared");
         assert!(dest.join("shape").is_file());
 
         let retry =
@@ -2716,6 +2850,7 @@ mod tests {
             name: &target.name,
             source: &source,
             destination: &destination,
+            managed_destination: false,
             previous_scope: Some(&scope),
             revision: None,
             compare_contents: false,
@@ -2914,9 +3049,25 @@ mod tests {
         let preserved = perform_backup_single(&preserve, dest_str, &[], None, &mut state);
         assert!(preserved.success);
         assert!(copy.join("資料.txt").is_file());
+        assert!(!repo_files_need_backup(
+            &preserve,
+            &dest,
+            state.get(&preserve.id),
+            &[],
+            true,
+            None,
+        ));
         let synced = current(&state);
         assert!(synced.remote_url.is_none());
         assert!(synced.sync_deletions);
+        assert!(repo_files_need_backup(
+            &synced,
+            &dest,
+            state.get(&synced.id),
+            &[],
+            true,
+            None,
+        ));
         let synced = perform_backup_single_with_progress(
             &synced,
             dest_str,
@@ -3114,6 +3265,27 @@ mod tests {
         .unwrap();
         assert_eq!(git(&remote, &["show-ref"]), explicit_refs);
 
+        // A redundant fetch would overwrite FETCH_HEAD, even with identical refs.
+        fs::write(mirror.join("FETCH_HEAD"), b"unchanged").unwrap();
+        let unchanged = perform_backup_single(&current(&state), backup_dest, &[], None, &mut state);
+        assert!(
+            unchanged.success && unchanged.skipped,
+            "{}",
+            unchanged.message
+        );
+        assert!(!unchanged.bundle_created);
+        assert_eq!(fs::read(mirror.join("FETCH_HEAD")).unwrap(), b"unchanged");
+        git(
+            &remote,
+            &["commit", "--allow-empty", "-m", "advance existing branch"],
+        );
+        let advanced = perform_backup_single(&current(&state), backup_dest, &[], None, &mut state);
+        assert!(
+            advanced.success && !advanced.skipped,
+            "{}",
+            advanced.message
+        );
+        assert_eq!(git(&remote, &["show-ref"]), git(&mirror, &["show-ref"]));
         git(&remote, &["branch", "-D", "old"]);
         git(&remote, &["commit", "--allow-empty", "-m", "second"]);
         let mut additive = current(&state);
@@ -3144,7 +3316,7 @@ mod tests {
             repo.github_mirror_last_fetched.as_deref(),
             Some(result.timestamp.as_str())
         );
-        assert!(!repo_sync_needed(
+        assert!(!repo_files_need_backup(
             &repo,
             &destination,
             state.get(&repo.id),

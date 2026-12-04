@@ -1,6 +1,6 @@
 use crate::backup::{
     backup_custom_target, custom_target_needs_backup, perform_backup_single_with_progress,
-    repo_sync_needed, resolve_custom_target_dest_root, resolved_path, BackupOptions,
+    repo_files_need_backup, resolve_custom_target_dest_root, resolved_path, BackupOptions,
 };
 use crate::config;
 use crate::github::fetch_github_repositories;
@@ -277,15 +277,17 @@ pub async fn match_repository_list(
             &backup_state,
             Some(&backup_dest),
             excludes,
-            inspect,
+            false, // Apply the backup policy before inspecting each repository.
             catalog.as_ref(),
         );
+        let destination = Path::new(&backup_dest);
+        let online = destination.is_dir();
         for repo in &mut repos {
             apply_repo_policy(&config, repo);
-            if repo.sync_deletions && !repo.needs_backup && Path::new(&backup_dest).is_dir() {
-                let needed = repo_sync_needed(
+            if !repo.needs_backup && online {
+                let needed = repo_files_need_backup(
                     repo,
-                    Path::new(&backup_dest),
+                    destination,
                     backup_state.get(&repo.id),
                     excludes,
                     inspect,
@@ -392,11 +394,11 @@ pub async fn backup_targets(
             Some(global.unwrap().canonicalize().map_err(|e| e.to_string())?)
         } else {
             global.and_then(|p| p.canonicalize().ok()).filter(|root| {
-                targets.iter().any(|target| {
-                    resolve_custom_target_dest_root(target, &backup_dest)
-                        .and_then(|p| resolved_path(&p).ok())
-                        .is_some_and(|p| p.starts_with(root))
-                })
+                targets
+                    .iter()
+                    .flat_map(|target| custom_output_paths(target, &backup_dest))
+                    .filter_map(|path| resolved_path(&path).ok())
+                    .any(|path| path.starts_with(root) || root.starts_with(path))
             })
         };
         let _destination = common

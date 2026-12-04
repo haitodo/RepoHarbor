@@ -251,6 +251,7 @@ pub struct FolderSync<'a> {
     pub name: &'a str,
     pub source: &'a Path,
     pub destination: &'a Path,
+    pub managed_destination: bool,
     pub previous_scope: Option<&'a str>,
     pub revision: Option<&'a str>,
     pub compare_contents: bool,
@@ -323,10 +324,6 @@ impl FolderSync<'_> {
             return Err("退避先の中を同期することはできません。".into());
         }
         let destination = self.destination;
-        let read_trees = || -> Result<(Tree, Tree), String> {
-            let (source, disk) = rayon::join(&read_source, || destination_tree(destination));
-            Ok((source?, disk?))
-        };
         let existed = check_directory(self.destination)?;
         let needs_confirmation = self.previous_scope != Some(scope.as_str());
         let journal = self.journal.filter(|_| !self.compare_contents);
@@ -396,6 +393,7 @@ impl FolderSync<'_> {
         }
         let mut retired = Vec::<PathBuf>::new();
         let mut items = Vec::new();
+        let mut retired_count = 0;
         let mut retained_directories = HashSet::new();
         for (path, kind) in disk.iter() {
             if original
@@ -413,13 +411,15 @@ impl FolderSync<'_> {
             if is_top_level {
                 retired.push(path.clone());
             }
-            items.push(if *kind == Entry::Directory {
-                format!("{}/", path.display())
-            } else {
-                path.display().to_string()
-            });
+            retired_count += 1;
+            if needs_confirmation {
+                items.push(if *kind == Entry::Directory {
+                    format!("{}/", path.display())
+                } else {
+                    path.display().to_string()
+                });
+            }
         }
-        let retired_count = items.len();
         if needs_confirmation {
             (self.confirm)(SyncPreview {
                 name: self.name.to_owned(),
@@ -444,7 +444,6 @@ impl FolderSync<'_> {
             .destination
             .parent()
             .ok_or("同期先に親フォルダがありません。")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let mut staging = None;
         let mut changed = !existed || !retired.is_empty();
         let mut stats = CopyStats::default();
@@ -471,6 +470,7 @@ impl FolderSync<'_> {
                 );
             if needs_copy {
                 if staging.is_none() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     staging = Some(
                         tempfile::Builder::new()
                             .prefix(".repoharbor-sync-")
@@ -514,6 +514,7 @@ impl FolderSync<'_> {
                         .sum::<Result<u64, String>>()
                 })
                 .sum::<Result<u64, String>>()?;
+            stats.copied += batch.len();
             report(&stats);
         }
         // With nothing to apply there is no write or retirement to protect with a second walk.
@@ -530,11 +531,17 @@ impl FolderSync<'_> {
                 retirement_path: None,
             });
         }
-        let trees_changed = {
-            let (current_source, current_disk) = read_trees()?;
-            current_source != *original || current_disk != *disk
+        // Writes to the common destination hold the app's destination lock.
+        let recheck_destination =
+            !self.managed_destination || needs_confirmation || self.compare_contents;
+        let (current_source, current_disk) = if recheck_destination {
+            let (source, disk) = rayon::join(&read_source, || destination_tree(destination));
+            (source?, Some(disk?))
+        } else {
+            (read_source()?, None)
         };
-        if trees_changed
+        if current_source != *original
+            || current_disk.is_some_and(|tree| tree != *disk)
             || folder_scope(self.source, self.destination, self.revision)? != scope
             || check_directory(self.destination)? != existed
         {
@@ -570,7 +577,6 @@ impl FolderSync<'_> {
                 fs::rename(ready.path().join("tree"), self.destination)
                     .map_err(|e| format!("{}: {e}", self.destination.display()))?;
                 record_copies();
-                stats.copied = copies.len();
                 report(&stats);
                 return Ok(SyncOutcome {
                     scope,
@@ -595,7 +601,9 @@ impl FolderSync<'_> {
             Ok(backup)
         };
         let apply = (|| -> Result<(), String> {
-            fs::create_dir_all(self.destination).map_err(|e| e.to_string())?;
+            if !existed {
+                fs::create_dir_all(self.destination).map_err(|e| e.to_string())?;
+            }
             for (path, kind) in original.iter() {
                 if *kind == Entry::Directory
                     && !retained_directories.contains(path)
@@ -646,7 +654,6 @@ impl FolderSync<'_> {
             });
         }
         record_copies();
-        stats.copied = copies.len();
         report(&stats);
         Ok(SyncOutcome {
             scope,
