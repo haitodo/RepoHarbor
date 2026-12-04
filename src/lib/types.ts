@@ -94,6 +94,8 @@ export interface MatchedRepo {
     source: SourceType;
     headSha?: string;
     lastBackup?: string;
+    localLastBackup?: string | null;
+    githubMirrorLastFetched?: string | null;
     isPrivate: boolean;
     isArchived: boolean;
     isFork: boolean;

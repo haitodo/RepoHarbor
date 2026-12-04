@@ -264,7 +264,7 @@ input[type=text]:focus, input[type=password]:focus, textarea:focus {
 .repo-table col.col-source { width: 9%; }
 .repo-table col.col-path { width: 8%; }
 .repo-table col.col-details { width: 7%; }
-.repo-table col.col-backup { width: 6.7rem; }
+.repo-table col.col-backup { width: 11.5rem; }
 .repo-table col.col-actions { width: 22rem; }
 .repo-table .col-select { text-align: center; }
 .repo-table th.col-actions { text-align: right; }

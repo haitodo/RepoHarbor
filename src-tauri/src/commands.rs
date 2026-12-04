@@ -261,6 +261,13 @@ pub async fn backup_targets(
                     .map(str::to_owned);
                 if let Some(entry) = entry {
                     updated.last_backup.clone_from(&entry.last_backup);
+                    if repo.local_path.is_some() {
+                        updated.local_last_backup.clone_from(&entry.last_backup);
+                    } else {
+                        updated
+                            .github_mirror_last_fetched
+                            .clone_from(&entry.last_backup);
+                    }
                     updated.backup_path = output_paths(repo, Path::new(&backup_dest), Some(entry))
                         .map(|(source, mirror)| {
                             if repo.local_path.is_some() {

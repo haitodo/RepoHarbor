@@ -215,6 +215,8 @@ pub struct MatchedRepo {
     pub source: SourceType,
     pub head_sha: Option<String>,
     pub last_backup: Option<String>,
+    pub local_last_backup: Option<String>,
+    pub github_mirror_last_fetched: Option<String>,
     pub is_private: bool,
     pub is_archived: bool,
     pub is_fork: bool,

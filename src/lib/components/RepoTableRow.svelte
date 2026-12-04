@@ -7,7 +7,6 @@
     HardDrive, 
     Cloud, 
     GitBranch, 
-    Clock, 
     ExternalLink,
     Play,
     RefreshCw,
@@ -15,6 +14,7 @@
   } from '@lucide/svelte';
   import { getGithubUrl, openGithubUrl } from '#lib/utils.ts';
   import type { MatchedRepo } from '#lib/types.ts';
+  import RepoBackupStatus from './RepoBackupStatus.svelte';
 
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
@@ -64,13 +64,11 @@
   $: gitBadge = getGitBadge(repo.localGitStatus);
   $: statusTitle = isCurrentProcessing ? (activeStep || 'バックアップ中') : (syncBadge.title ?? syncBadge.text);
   $: sourceLabel = repo.source === 'Both' ? 'ローカル / GitHub' : repo.source === 'Local' ? 'ローカル' : 'GitHub';
-  $: savedAt = repo.lastBackup ? new Date(repo.lastBackup).toLocaleString('ja-JP') : '未保存';
   $: nameTitle = [
     repo.owner ? `${repo.owner}/${repo.name}` : repo.name,
     repo.localPath,
     [sourceLabel, gitBadge?.text, repo.isPrivate && '非公開', repo.isFork && 'フォーク', repo.isArchived && 'アーカイブ'].filter(Boolean).join(' · '),
-    repo.headSha && `SHA　${repo.headSha}`,
-    `最終保存　${savedAt}`
+    repo.headSha && `SHA　${repo.headSha}`
   ].filter(Boolean).join('\n');
 </script>
 
@@ -117,6 +115,7 @@
         {#if repo.isArchived}<span title="Archived Repository"><Archive size={10} /></span>{/if}
       </span>
     </div>
+    <div class="compact-backup-status"><RepoBackupStatus {repo} /></div>
   </td>
 
   <td class="col-source" title={sourceLabel}>
@@ -145,14 +144,8 @@
     {/if}
   </td>
 
-  <td class="col-backup" title={savedAt}>
-    <span class="date-text">
-      {#if repo.lastBackup}
-        <Clock size={10} /><span class="cell-text">{new Date(repo.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
-      {:else}
-        未保存
-      {/if}
-    </span>
+  <td class="col-backup">
+    <RepoBackupStatus {repo} />
   </td>
 
   <td class="col-actions">
@@ -285,12 +278,15 @@
     white-space: nowrap;
   }
 
-  .date-text {
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    white-space: nowrap;
+  .compact-backup-status {
+    display: none;
+  }
+
+  @container library (max-width: 430px) {
+    .compact-backup-status {
+      display: block;
+      margin-top: 2px;
+    }
   }
 
   .repo-row.processing {

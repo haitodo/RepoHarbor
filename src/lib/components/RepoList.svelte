@@ -402,8 +402,8 @@
             <th class="col-source" title="カテゴリ / ソース">分類</th>
             <th class="col-path" title="コピー元のパス">パス</th>
             <th class="col-details" title="ファイル詳細 / コミット SHA">詳細 / SHA</th>
-            <th class="col-backup clickable-header" title="最終バックアップ" on:click={() => toggleSort('backup-desc')}>
-              <span>最終保存</span>
+            <th class="col-backup clickable-header" title="更新対象の最終保存日時で並べ替え" on:click={() => toggleSort('backup-desc')}>
+              <span>バックアップ</span>
               {#if sortBy === 'backup-desc'}<span class="sort-arrow">▼</span>{:else if sortBy === 'backup-asc'}<span class="sort-arrow">▲</span>{/if}
             </th>
             <th class="col-actions">操作</th>

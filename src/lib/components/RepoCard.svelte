@@ -7,7 +7,6 @@
     HardDrive, 
     Cloud, 
     GitBranch, 
-    Clock, 
     ExternalLink,
     Play,
     RefreshCw,
@@ -15,6 +14,7 @@
   } from '@lucide/svelte';
   import { getGithubUrl, openGithubUrl } from '#lib/utils.ts';
   import type { MatchedRepo } from '#lib/types.ts';
+  import RepoBackupStatus from './RepoBackupStatus.svelte';
 
   export let repo: MatchedRepo;
   export let onBackup: (repo: MatchedRepo) => void;
@@ -122,21 +122,15 @@
       </div>
     {/if}
 
-    <div class="meta-details">
-      {#if repo.headSha}
+    {#if repo.headSha}
+      <div class="meta-details">
         <div class="detail-item">
           <GitBranch size={10} />
           <span class="sha">{repo.headSha.slice(0, 7)}</span>
         </div>
-      {/if}
-
-      <div class="detail-item">
-        <Clock size={10} />
-        <span class="date">
-          {repo.lastBackup ? new Date(repo.lastBackup).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '未保存'}
-        </span>
       </div>
-    </div>
+    {/if}
+    <RepoBackupStatus {repo} />
   </div>
 
   <div class="card-actions">
@@ -324,6 +318,7 @@
   .meta-details {
     display: flex;
     gap: 10px;
+    margin-bottom: 4px;
     font-family: var(--font-mono);
     font-size: 0.72rem;
     color: var(--text-dim);
