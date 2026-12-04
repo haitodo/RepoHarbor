@@ -80,6 +80,7 @@ pub async fn match_all_repos(
         local_repos,
         backup_dest,
         custom_excludes,
+        None,
     )
     .await?
     .repos)
@@ -92,6 +93,7 @@ pub async fn match_repository_list(
     local_repos: Vec<LocalRepo>,
     backup_dest: String,
     custom_excludes: Option<Vec<String>>,
+    check_local_files: Option<bool>,
 ) -> Result<RepositoryList, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let backup_state = load_backup_state(&app_handle, &backup_dest)?;
@@ -101,6 +103,7 @@ pub async fn match_repository_list(
             &backup_state,
             Some(&backup_dest),
             custom_excludes.as_deref().unwrap_or_default(),
+            check_local_files.unwrap_or(true),
         );
         Ok(RepositoryList {
             repos,
@@ -231,11 +234,15 @@ pub async fn backup_targets(
                             excludes,
                             config.github_token.as_deref(),
                             &mut state,
-                            |step| {
+                            |step, checked, skipped, copied, bytes| {
                                 let _ = app_handle.emit(
                                     "backup-progress",
                                     BackupProgressPayload {
                                         step: step.to_owned(),
+                                        files_checked: progress.files_checked + checked,
+                                        files_skipped: progress.files_skipped + skipped,
+                                        files_copied: progress.files_copied + copied,
+                                        bytes_transferred: progress.bytes_transferred + bytes,
                                         ..progress.clone()
                                     },
                                 );
@@ -429,12 +436,13 @@ pub fn select_folder(default_path: Option<String>) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn check_path_exists(path: String) -> bool {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    Path::new(trimmed).exists()
+pub async fn check_path_exists(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = path.trim();
+        !trimmed.is_empty() && Path::new(trimmed).exists()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -561,7 +569,7 @@ pub async fn check_custom_targets_status(
         let mut config = config::load_config(&app_handle)?;
         let global_excludes = &config.custom_exclude_patterns;
 
-        for target in config.custom_targets.iter_mut() {
+        for target in config.custom_targets.iter_mut().filter(|t| t.enabled) {
             target.backup_path = resolve_custom_target_dest_root(target, &backup_dest)
                 .map(|dest| {
                     if target.is_directory || !target.source_paths.is_empty() {

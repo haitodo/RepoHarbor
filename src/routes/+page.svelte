@@ -60,7 +60,8 @@
   let isScanningLocal: boolean = false;
   let isScanningGithub: boolean = false;
   let isCheckingBackup = false;
-  $: isScanning = isScanningLocal || isScanningGithub || isCheckingBackup;
+  let isCheckingStatus = false;
+  $: isScanning = isScanningLocal || isCheckingStatus || isCheckingBackup;
   let isBackingUp: boolean = false;
   let isDriveConnected: boolean = true;
   let isSettingsOpen: boolean = false;
@@ -76,6 +77,7 @@
   let disposed = false;
   let toastTimer: ReturnType<typeof setTimeout>;
   let matchRequest = 0;
+  let githubMatchPending = false;
   let statusRequest = 0;
   let resultRevision = 0;
   const repoRevisions = new Map<string, number>();
@@ -117,16 +119,9 @@
     if (!await loadSettings()) return;
     await loadLocalCache();
 
-    const tasks: Promise<unknown>[] = [
-      handleScanLocal(false),
-      checkCustomTargetsStatus()
-    ];
-    if (config.githubToken) {
-      tasks.push(handleFetchGithub(false));
-    }
-
-    await Promise.allSettled(tasks);
-    await rematch();
+    void checkCustomTargetsStatus();
+    if (config.githubToken) void handleFetchGithub();
+    if (await handleScanLocal(false)) await rematch();
   });
 
   onDestroy(() => {
@@ -212,13 +207,17 @@
   }
 
   async function handleScanLocal(refresh = true, announce = true) {
-    if (isScanningLocal) return false;
+    if (isScanningLocal || isCheckingStatus) return false;
     isScanningLocal = true;
     const since = resultRevision;
     try {
       const scanned = await invoke<LocalRepo[]>('scan_local', { paths: config.scanPaths });
       localRepos = keepCompleted(scanned, localRepos, localRevisions, since, r => r.path);
-      if (refresh) await Promise.all([checkDriveConnected(), rematch(), checkCustomTargetsStatus()]);
+      if (refresh) {
+        isCheckingStatus = true;
+        isScanningLocal = false;
+        await Promise.all([checkDriveConnected(), rematch(true), checkCustomTargetsStatus()]);
+      }
       if (announce) {
         const offlineCount = localRepos.filter(r => r.gitStatusSummary === 'Offline').length;
         if (offlineCount > 0) {
@@ -233,6 +232,8 @@
       return false;
     } finally {
       isScanningLocal = false;
+      isCheckingStatus = false;
+      if (githubMatchPending && !isCheckingBackup) void rematch();
     }
   }
 
@@ -245,7 +246,10 @@
         excludeForks: config.excludeForks,
         excludeArchived: config.excludeArchived
       });
-      if (refresh) await rematch();
+      if (refresh) {
+        if (isCheckingStatus || isCheckingBackup) githubMatchPending = true;
+        else await rematch();
+      }
       showToast(`${githubRepos.length} 件の GitHub リポジトリを取得しました。`, 'success');
     } catch (e: any) {
       showToast(`GitHub取得失敗: ${e}`, 'error');
@@ -254,7 +258,8 @@
     }
   }
 
-  async function rematch() {
+  async function rematch(checkLocalFiles = false) {
+    githubMatchPending = false;
     const request = ++matchRequest;
     const since = resultRevision;
     try {
@@ -262,7 +267,8 @@
         githubRepos,
         localRepos,
         backupDest: config.backupDestination,
-        customExcludes: config.customExcludePatterns
+        customExcludes: config.customExcludePatterns,
+        checkLocalFiles
       });
       if (request !== matchRequest) return false;
       matchedRepos = keepCompleted(library.repos, matchedRepos, repoRevisions, since, r => r.id);
@@ -499,25 +505,21 @@
   }
 
   async function handleBackupAll() {
-    if (isScanningLocal || isScanningGithub || isCheckingBackup || isBackingUp) return;
+    if (isScanningLocal || isCheckingStatus || isCheckingBackup || isBackingUp) return;
     isCheckingBackup = true;
     try {
-      const [scanned, checkedTargets] = await Promise.all([
+      const [scanned] = await Promise.all([
         handleScanLocal(false, false),
-        checkCustomTargetsStatus(),
         checkDriveConnected()
       ]);
-      if (!scanned) return;
-      if (!checkedTargets) {
-        showToast('ファイル・フォルダの変更を確認できませんでした。', 'error');
-        return;
-      }
-      if (!await rematch()) return;
+      if (!scanned || !await rematch()) return;
     } finally {
       isCheckingBackup = false;
+      if (githubMatchPending) void rematch();
     }
-    const targetRepos = matchedRepos.filter(r => r.needsBackup);
-    const targetCustoms = customTargets.filter(t => t.enabled && t.needsBackup);
+    // Local sources are compared with the destination as they are backed up.
+    const targetRepos = matchedRepos.filter(r => r.needsBackup || (r.localPath && r.localGitStatus !== 'Offline'));
+    const targetCustoms = customTargets.filter(t => t.enabled);
     const totalCount = targetRepos.length + targetCustoms.length;
 
     if (totalCount === 0) {
@@ -605,12 +607,12 @@
 
 <div class="app-layout">
   <Sidebar active={activeTab} gitCount={matchedRepos.length} fileCount={customTargets.length}
-    {needed} busy={isBackingUp || isScanning} onNavigate={navigate} onFetch={() => handleFetchGithub()}
+    {needed} busy={isBackingUp || isScanningGithub} onNavigate={navigate} onFetch={() => handleFetchGithub()}
     onLogs={handleOpenLogs} onSettings={() => isSettingsOpen = true}/>
   <main class="workspace" bind:this={workspace}>
     <div class="workspace-inner">
     <Header active={activeTab} repoCount={matchedRepos.length} fileCount={customTargets.length} {needed} {hasBackupSources}
-      bind:searchQuery backupDestination={config.backupDestination} {isScanning} {isCheckingBackup} {isBackingUp} {isDriveConnected}
+      bind:searchQuery backupDestination={config.backupDestination} {isScanning} {isCheckingStatus} {isCheckingBackup} {isBackingUp} {isDriveConnected}
       onScanLocal={() => handleScanLocal()} onBackupAll={handleBackupAll} onOpenSettings={() => isSettingsOpen = true}
       onOpenExplorer={handleOpenExplorer} onAddFolder={handleAddFolder} onAddFile={handleAddFile} onNavigate={navigate}/>
 

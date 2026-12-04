@@ -99,7 +99,14 @@ pub fn match_repositories(
     backup_state: &BackupStateMap,
     backup_dest: Option<&str>,
 ) -> Vec<MatchedRepo> {
-    match_with_excludes(github_repos, local_repos, backup_state, backup_dest, &[])
+    match_with_excludes(
+        github_repos,
+        local_repos,
+        backup_state,
+        backup_dest,
+        &[],
+        true,
+    )
 }
 
 pub fn match_with_excludes(
@@ -108,6 +115,7 @@ pub fn match_with_excludes(
     backup_state: &BackupStateMap,
     backup_dest: Option<&str>,
     excludes: &[String],
+    check_local_files: bool,
 ) -> Vec<MatchedRepo> {
     let mut remotes: HashMap<_, _> = github_repos
         .iter()
@@ -230,9 +238,9 @@ pub fn match_with_excludes(
         };
         if let Some(dest) = dest {
             repo.needs_backup |= state.is_none() || !outputs_exist(&repo, dest, state);
-            if let Some(local) =
-                local.filter(|l| !repo.needs_backup && l.git_status_summary != "Offline")
-            {
+            if let Some(local) = local.filter(|l| {
+                check_local_files && !repo.needs_backup && l.git_status_summary != "Offline"
+            }) {
                 if let Some((source, _)) = output_paths(&repo, dest, state) {
                     repo.needs_backup =
                         check_local_source_needs_backup(Path::new(&local.path), &source, excludes);

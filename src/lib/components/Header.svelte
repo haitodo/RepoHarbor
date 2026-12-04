@@ -13,6 +13,7 @@
   export let isScanning: boolean;
   export let hasBackupSources: boolean;
   export let isCheckingBackup: boolean;
+  export let isCheckingStatus: boolean;
   export let onScanLocal: () => void;
   export let onBackupAll: () => void;
   export let onOpenSettings: () => void;
@@ -64,7 +65,7 @@
     </div>
   {/if}
   <div class="quick-actions" aria-label="対象を追加">
-    <button on:click={onScanLocal} disabled={isScanning || isBackingUp}><span class="quick-icon mint"><FolderSearch size={17}/></span>{isScanning ? 'スキャン中' : 'ローカルをスキャン'}<ArrowUpRight size={14} class="arrow"/></button>
+    <button on:click={onScanLocal} disabled={isScanning || isBackingUp}><span class="quick-icon mint"><FolderSearch size={17}/></span>{isCheckingStatus ? '保存先を照合中' : isScanning ? 'スキャン中' : 'ローカルをスキャン'}<ArrowUpRight size={14} class="arrow"/></button>
     <button on:click={onAddFolder}><span class="quick-icon gold"><FolderPlus size={17}/></span>フォルダを追加<ArrowUpRight size={14} class="arrow"/></button>
     <button on:click={onAddFile}><span class="quick-icon blue"><FilePlus2 size={17}/></span>ファイルを追加<ArrowUpRight size={14} class="arrow"/></button>
   </div>

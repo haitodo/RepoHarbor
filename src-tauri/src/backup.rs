@@ -35,6 +35,13 @@ struct CopyStats {
     bytes: u64,
 }
 
+#[derive(Clone, Copy)]
+enum ContentCheck {
+    MetadataOnly,
+    AmbiguousTimestamps,
+    MatchingTimestamps,
+}
+
 /// Copy through a temporary file so an interrupted backup never leaves a
 /// truncated destination file. The final rename is atomic on the same volume.
 fn copy_file_safely(src: &Path, dest: &Path) -> io::Result<u64> {
@@ -157,7 +164,7 @@ pub fn perform_backup_single(
         custom_excludes,
         github_token,
         state_map,
-        |_| {},
+        |_, _, _, _, _| {},
     )
 }
 
@@ -171,7 +178,7 @@ pub fn perform_backup_single_with_progress<F>(
     on_step: F,
 ) -> BackupResult
 where
-    F: Fn(&str),
+    F: Fn(&str, usize, usize, usize, u64),
 {
     let timestamp = Local::now().to_rfc3339();
     let dest_path = Path::new(backup_dest);
@@ -193,7 +200,7 @@ where
         };
     }
 
-    on_step("バックアップ初期化中...");
+    on_step("バックアップ初期化中...", 0, 0, 0, 0);
 
     let fail = |message: String| BackupResult {
         repo_name: repo.name.clone(),
@@ -265,7 +272,7 @@ where
     }
 
     if unchanged && outputs_exist(repo, dest_path, previous) && local.is_none() {
-        on_step("最新状態のためスキップ");
+        on_step("最新状態のためスキップ", 0, 0, 0, 0);
         let result = BackupResult {
             repo_name: repo.name.clone(),
             success: true,
@@ -326,7 +333,16 @@ where
             }
 
             // 1. ローカルソースコードの差分コピー
-            on_step("ソースファイルコピー中...");
+            let report_source = |stats: &CopyStats| {
+                on_step(
+                    "ソースファイルの差分確認・コピー中...",
+                    stats.checked,
+                    stats.skipped,
+                    stats.copied,
+                    stats.bytes,
+                );
+            };
+            report_source(&CopyStats::default());
             let verify_existing = previous.is_none_or(|entry| entry.worktree_version.is_none());
             let verify_dirty =
                 !verify_existing && !unchanged && local.as_ref().is_some_and(|l| l.is_dirty);
@@ -336,6 +352,7 @@ where
                 &compiled_patterns,
                 verify_existing,
                 verify_dirty,
+                report_source,
             ) {
                 Ok(stats) => {
                     result.source_files_copied = stats.copied;
@@ -360,7 +377,13 @@ where
                     bundle_rel_path = Some(format!("GitMirror/{bundle_name}"));
                 }
             } else {
-                on_step("Git bundle 生成中...");
+                on_step(
+                    "Git bundle 生成中...",
+                    result.files_checked,
+                    result.files_skipped,
+                    result.source_files_copied,
+                    result.bytes_transferred,
+                );
                 match create_git_bundle(local_path, &history_path) {
                     Ok(_) => {
                         result.bundle_created = true;
@@ -382,7 +405,7 @@ where
         }
     } else if let Some(ref remote_url) = repo.remote_url {
         // ローカル無し: git clone --mirror または git remote update
-        on_step("リモートミラー同期中...");
+        on_step("リモートミラー同期中...", 0, 0, 0, 0);
         match sync_remote_mirror(remote_url, &history_path, github_token) {
             Ok(_) => {
                 result.bundle_created = true;
@@ -480,6 +503,7 @@ fn copy_local_source_files(
     exclude_patterns: &[Pattern],
     verify_existing: bool,
     verify_dirty: bool,
+    report_progress: impl Fn(&CopyStats),
 ) -> Result<CopyStats, String> {
     let mut stats = CopyStats::default();
     visit_local_source_files(
@@ -489,7 +513,12 @@ fn copy_local_source_files(
         verify_dirty,
         |src, meta, dest, dirty| {
             stats.checked += 1;
-            if file_needs_copy(src, meta, dest, verify_existing || dirty) {
+            let check = if verify_existing || dirty {
+                ContentCheck::MatchingTimestamps
+            } else {
+                ContentCheck::AmbiguousTimestamps
+            };
+            if file_needs_copy(src, meta, dest, check) {
                 let bytes =
                     copy_file_safely(src, dest).map_err(|e| format!("{}: {e}", src.display()))?;
                 stats.copied += 1;
@@ -497,9 +526,13 @@ fn copy_local_source_files(
             } else {
                 stats.skipped += 1;
             }
+            if stats.checked.is_multiple_of(50) {
+                report_progress(&stats);
+            }
             Ok(false)
         },
     )?;
+    report_progress(&stats);
     Ok(stats)
 }
 
@@ -519,7 +552,7 @@ pub(crate) fn check_local_source_needs_backup(
         return true;
     }
     visit_local_source_files(src, dest, &patterns, false, |src, meta, dest, _| {
-        Ok(file_needs_copy(src, meta, dest, false))
+        Ok(file_needs_copy(src, meta, dest, ContentCheck::MetadataOnly))
     })
     .unwrap_or(true)
 }
@@ -623,16 +656,12 @@ fn visit_local_source_files(
 }
 
 pub fn should_copy_file(src: &Path, dest: &Path) -> bool {
-    src.metadata()
-        .map_or(true, |meta| file_needs_copy(src, &meta, dest, false))
+    src.metadata().map_or(true, |meta| {
+        file_needs_copy(src, &meta, dest, ContentCheck::AmbiguousTimestamps)
+    })
 }
 
-fn file_needs_copy(
-    src: &Path,
-    src_meta: &fs::Metadata,
-    dest: &Path,
-    verify_contents: bool,
-) -> bool {
+fn file_needs_copy(src: &Path, src_meta: &fs::Metadata, dest: &Path, check: ContentCheck) -> bool {
     let Ok(dest_meta) = fs::symlink_metadata(dest) else {
         return true;
     };
@@ -645,7 +674,8 @@ fn file_needs_copy(
     let dest_nanos = FileTime::from_system_time(d).nanoseconds();
     if s == d {
         // Git の変更情報、引き継ぎ、秒単位の時刻では、メタデータの一致だけに頼らない。
-        return (verify_contents || dest_nanos == 0)
+        return (matches!(check, ContentCheck::MatchingTimestamps)
+            || dest_nanos == 0 && matches!(check, ContentCheck::AmbiguousTimestamps))
             && !same_file_contents(src, dest).unwrap_or(false);
     }
     let difference = s.duration_since(d).unwrap_or_else(|e| e.duration());
@@ -663,7 +693,7 @@ fn file_needs_copy(
             return true;
         }
     }
-    !same_file_contents(src, dest).unwrap_or(false)
+    !matches!(check, ContentCheck::MetadataOnly) && !same_file_contents(src, dest).unwrap_or(false)
 }
 
 fn same_file_contents(src: &Path, dest: &Path) -> io::Result<bool> {
@@ -1081,10 +1111,12 @@ where
                 "差分検査完了: {}件検査、{}件コピー、{}件スキップ",
                 result.files_checked, result.source_files_copied, result.files_skipped
             );
-            target.last_backup = Some(result.timestamp.clone());
-            target.last_copied_files = result.source_files_copied;
-            target.last_total_files = result.files_checked;
-            target.last_bytes_copied = result.bytes_transferred;
+            if !result.skipped || target.last_backup.is_none() {
+                target.last_backup = Some(result.timestamp.clone());
+                target.last_copied_files = result.source_files_copied;
+                target.last_total_files = result.files_checked;
+                target.last_bytes_copied = result.bytes_transferred;
+            }
             target.needs_backup = false;
             let path = if target.is_directory || !target.source_paths.is_empty() {
                 dest_root
@@ -1140,7 +1172,9 @@ pub fn check_custom_target_needs_backup(
         Ok(if dir {
             !dest.is_dir()
         } else {
-            should_copy_file(src, dest)
+            src.metadata().map_or(true, |meta| {
+                file_needs_copy(src, &meta, dest, ContentCheck::MetadataOnly)
+            })
         })
     })
     .unwrap_or(true)
