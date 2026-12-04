@@ -2,6 +2,7 @@ pub mod backup;
 pub mod commands;
 pub mod config;
 pub mod github;
+mod journal;
 pub mod matcher;
 pub mod models;
 mod repo_storage;
@@ -15,6 +16,13 @@ use commands::*;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            use tauri::Manager;
+            if let Ok(dir) = app.path().app_cache_dir() {
+                journal::initialize(dir.join("ntfs-journal-v1"));
+            }
+            Ok(())
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .invoke_handler(tauri::generate_handler![

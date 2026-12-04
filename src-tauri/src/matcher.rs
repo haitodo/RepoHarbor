@@ -304,8 +304,12 @@ pub fn match_with_excludes(
                 check_local_files && !repo.needs_backup && l.git_status_summary != "Offline"
             }) {
                 if let Some((source, _)) = output_paths(&repo, dest, state) {
-                    repo.needs_backup =
-                        check_local_source_needs_backup(Path::new(&local.path), &source, excludes);
+                    repo.needs_backup = check_local_source_needs_backup(
+                        Path::new(&local.path),
+                        &source,
+                        excludes,
+                        (!local.is_dirty).then_some(state.is_some_and(|s| s.sync_scope.is_some())),
+                    );
                 }
             }
             repo.backup_path = display_state

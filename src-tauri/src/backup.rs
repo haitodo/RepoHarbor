@@ -13,6 +13,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 #[cfg(target_os = "windows")]
@@ -37,10 +38,17 @@ pub(crate) struct CopyStats {
 }
 
 #[derive(Clone, Copy)]
-enum ContentCheck {
+pub(crate) enum ContentCheck {
     MetadataOnly,
     AmbiguousTimestamps,
     MatchingTimestamps,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BackupOptions<'a> {
+    pub journal: Option<&'a crate::journal::Cache>,
+    pub excludes: &'a [String],
+    pub compare_contents: bool,
 }
 
 /// Copy through a temporary file so an interrupted backup never leaves a
@@ -55,43 +63,45 @@ pub(crate) fn copy_file_safely(src: &Path, dest: &Path) -> io::Result<u64> {
         .prefix(".repoharbor-")
         .tempfile_in(parent)?
         .into_temp_path();
-    let before = fs::metadata(src)?;
-    let result = (|| {
-        let bytes = fs::copy(src, &temp)?;
-        let after = fs::metadata(src)?;
-        if bytes != before.len()
-            || bytes != after.len()
-            || before.modified()? != after.modified()?
-        {
-            return Err(io::Error::other(format!(
-                "コピー中にファイルが変更されました: {}",
-                src.display()
-            )));
-        }
-        let copied = fs::metadata(&temp)?;
-        if copied.modified()? != before.modified()? {
-            // fs::copy also copies the read-only attribute. Windows denies opening
-            // that copy for a timestamp change until the attribute is cleared.
-            #[cfg(windows)]
-            if copied.permissions().readonly() {
-                let mut writable = copied.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                writable.set_readonly(false);
-                fs::set_permissions(&temp, writable)?;
-            }
-            set_file_mtime(&temp, FileTime::from_last_modification_time(&before))?;
-            #[cfg(windows)]
-            if copied.permissions().readonly() {
-                fs::set_permissions(&temp, copied.permissions())?;
-            }
-        }
+    let result = copy_to_staging(src, &temp).and_then(|bytes| {
         install_temp_file(&temp, dest)?;
         Ok(bytes)
-    })();
+    });
     if result.is_err() {
         let _ = remove_file_safely(&temp);
     }
     result
+}
+
+/// The caller owns this unpublished file and publishes it after validation.
+pub(crate) fn copy_to_staging(src: &Path, temp: &Path) -> io::Result<u64> {
+    let before = fs::metadata(src)?;
+    let bytes = fs::copy(src, temp)?;
+    let after = fs::metadata(src)?;
+    if bytes != before.len() || bytes != after.len() || before.modified()? != after.modified()? {
+        return Err(io::Error::other(format!(
+            "コピー中にファイルが変更されました: {}",
+            src.display()
+        )));
+    }
+    let copied = fs::metadata(temp)?;
+    if copied.modified()? != before.modified()? {
+        // fs::copy also copies the read-only attribute. Windows denies opening
+        // that copy for a timestamp change until the attribute is cleared.
+        #[cfg(windows)]
+        if copied.permissions().readonly() {
+            let mut writable = copied.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            fs::set_permissions(temp, writable)?;
+        }
+        set_file_mtime(temp, FileTime::from_last_modification_time(&before))?;
+        #[cfg(windows)]
+        if copied.permissions().readonly() {
+            fs::set_permissions(temp, copied.permissions())?;
+        }
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn install_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
@@ -163,7 +173,10 @@ pub fn perform_backup_single(
     perform_backup_single_with_progress(
         repo,
         backup_dest,
-        custom_excludes,
+        BackupOptions {
+            excludes: custom_excludes,
+            ..Default::default()
+        },
         github_token,
         state_map,
         &|_| Ok(()),
@@ -175,7 +188,7 @@ pub fn perform_backup_single(
 pub(crate) fn perform_backup_single_with_progress<F>(
     repo: &MatchedRepo,
     backup_dest: &str,
-    custom_excludes: &[String],
+    options: BackupOptions<'_>,
     github_token: Option<&str>,
     state_map: &mut BackupStateMap,
     confirm: &ConfirmSync<'_>,
@@ -184,6 +197,7 @@ pub(crate) fn perform_backup_single_with_progress<F>(
 where
     F: Fn(&str, usize, usize, usize, u64),
 {
+    let custom_excludes = options.excludes;
     let timestamp = Local::now().to_rfc3339();
     let dest_path = Path::new(backup_dest);
 
@@ -244,6 +258,9 @@ where
             }
         }
     } else {
+        if let Err(error) = sync::validate_destination(dest_path, &history_path) {
+            return fail(error);
+        }
         None
     };
     let unchanged = local
@@ -368,9 +385,25 @@ where
                 );
             };
             report_source(&CopyStats::default());
-            let verify_existing = previous.is_none_or(|entry| entry.worktree_version.is_none());
+            let verify_existing = options.compare_contents
+                || previous.is_none_or(|entry| entry.worktree_version.is_none());
             let verify_dirty =
                 !verify_existing && !unchanged && local.as_ref().is_some_and(|l| l.is_dirty);
+            let journal = options
+                .journal
+                .filter(|_| {
+                    !verify_existing && unchanged && local.as_ref().is_some_and(|l| !l.is_dirty)
+                })
+                .and_then(|cache| {
+                    git_journal(
+                        cache,
+                        local_path,
+                        &repos_dir,
+                        custom_excludes,
+                        &compiled_patterns,
+                        repo.sync_deletions,
+                    )
+                });
             let copy = if repo.sync_deletions {
                 let folder = FolderSync {
                     name: &repo.name,
@@ -379,10 +412,19 @@ where
                     previous_scope,
                     confirm,
                     revision: repo.sync_revision.as_deref(),
+                    compare_contents: verify_existing || !unchanged,
+                    journal: journal.as_ref(),
                 };
                 folder
                     .run(
-                        || local_tree(local_path, &repos_dir, &compiled_patterns),
+                        || {
+                            local_tree(
+                                local_path,
+                                &repos_dir,
+                                &compiled_patterns,
+                                local.as_ref().is_some_and(|l| l.is_dirty),
+                            )
+                        },
                         report_source,
                     )
                     .map(|outcome| {
@@ -392,6 +434,14 @@ where
                         sync_scope = Some(outcome.scope);
                         outcome.stats
                     })
+            } else if let Some(count) = journal.as_ref().and_then(|p| p.unchanged()) {
+                let stats = CopyStats {
+                    checked: count,
+                    skipped: count,
+                    ..Default::default()
+                };
+                report_source(&stats);
+                Ok(stats)
             } else {
                 copy_local_source_files(
                     local_path,
@@ -399,11 +449,17 @@ where
                     &compiled_patterns,
                     verify_existing,
                     verify_dirty,
+                    journal.as_ref(),
                     report_source,
                 )
             };
             match copy {
                 Ok(stats) => {
+                    if !repo.sync_deletions && stats.copied == 0 {
+                        if let Some(pair) = &journal {
+                            pair.confirm(stats.checked);
+                        }
+                    }
                     result.source_files_copied = stats.copied;
                     result.files_checked = stats.checked;
                     result.files_skipped = stats.skipped;
@@ -461,7 +517,7 @@ where
                 .push_str("指定されたローカルパスが存在しません。");
         }
     } else if let Some(ref remote_url) = repo.remote_url {
-        // ローカル無し: git clone --mirror または git remote update
+        // ローカル無し: git clone --mirror または Git 参照の更新
         on_step("リモートミラー同期中...", 0, 0, 0, 0);
         match sync_remote_mirror(
             remote_url,
@@ -580,6 +636,7 @@ fn copy_local_source_files(
     exclude_patterns: &[Pattern],
     verify_existing: bool,
     verify_dirty: bool,
+    journal: Option<&crate::journal::Pair>,
     report_progress: impl Fn(&CopyStats),
 ) -> Result<CopyStats, String> {
     let mut stats = CopyStats::default();
@@ -591,7 +648,11 @@ fn copy_local_source_files(
         true,
         |src, meta, dest, dirty| {
             stats.checked += 1;
-            let check = if verify_existing || dirty {
+            let check = if verify_existing
+                || dirty
+                || journal
+                    .is_some_and(|p| dest.strip_prefix(dest_dir).is_ok_and(|rel| p.verify(rel)))
+            {
                 ContentCheck::MatchingTimestamps
             } else {
                 ContentCheck::AmbiguousTimestamps
@@ -614,23 +675,83 @@ fn copy_local_source_files(
     Ok(stats)
 }
 
-fn local_tree(src: &Path, dest: &Path, patterns: &[Pattern]) -> Result<Tree, String> {
-    let mut tree = Tree::new();
-    visit_local_source_files(src, dest, patterns, false, false, |_, meta, path, _| {
-        let relative = path.strip_prefix(dest).map_err(|e| e.to_string())?;
-        for parent in relative
-            .ancestors()
-            .skip(1)
-            .take_while(|p| !p.as_os_str().is_empty())
+fn git_journal(
+    cache: &crate::journal::Cache,
+    src: &Path,
+    dest: &Path,
+    excludes: &[String],
+    patterns: &[Pattern],
+    mirror: bool,
+) -> Option<crate::journal::Pair> {
+    use sha2::{Digest, Sha256};
+    // Git's index, external excludes and worktree settings can change outside the watched root.
+    let output = create_silent_command("git")
+        .current_dir(src)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut files = HashSet::new();
+    let mut dirs = HashSet::new();
+    for raw in output.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let path = crate::scanner::git_path(raw)?;
+        if patterns
+            .iter()
+            .any(|p| p.matches(&path.to_string_lossy().replace('\\', "/")))
         {
-            tree.insert(parent.to_owned(), Entry::Directory);
+            continue;
         }
-        tree.insert(
-            relative.to_owned(),
-            Entry::file(meta).map_err(|e| e.to_string())?,
-        );
-        Ok(false)
-    })?;
+        files.insert(path);
+        dirs.extend(path.ancestors().skip(1));
+    }
+    let policy =
+        serde_json::to_string(&(format!("{:x}", Sha256::digest(&output.stdout)), excludes)).ok()?;
+    cache.pair(src, dest, &policy, mirror, true, |p, dir| {
+        if dir {
+            dirs.contains(p)
+        } else {
+            files.contains(p)
+        }
+    })
+}
+
+fn local_tree(
+    src: &Path,
+    dest: &Path,
+    patterns: &[Pattern],
+    verify_dirty: bool,
+) -> Result<Tree, String> {
+    let mut tree = Tree::new();
+    visit_local_source_files(
+        src,
+        dest,
+        patterns,
+        verify_dirty,
+        false,
+        |_, meta, path, dirty| {
+            let relative = path.strip_prefix(dest).map_err(|e| e.to_string())?;
+            for parent in relative
+                .ancestors()
+                .skip(1)
+                .take_while(|p| !p.as_os_str().is_empty())
+            {
+                tree.insert(parent.to_owned(), Entry::Directory);
+            }
+            tree.insert(
+                relative.to_owned(),
+                Entry::file(meta, dirty).map_err(|e| e.to_string())?,
+            );
+            Ok(false)
+        },
+    )?;
     Ok(tree)
 }
 
@@ -680,7 +801,14 @@ pub(crate) fn repo_sync_needed(
         .map(|p| Pattern::new(p))
         .collect::<Result<Vec<_>, _>>();
     patterns.map_or(true, |patterns| {
-        local_tree(source, &worktree, &patterns)
+        if repo.local_git_status.as_deref() == Some("Clean") {
+            if let Some(needed) =
+                git_journal_needs_backup(source, &worktree, exclusions, &patterns, true, true)
+            {
+                return needed;
+            }
+        }
+        local_tree(source, &worktree, &patterns, false)
             .and_then(|tree| sync::has_changes(&tree, source, &worktree))
             .unwrap_or(true)
     })
@@ -690,6 +818,7 @@ pub(crate) fn check_local_source_needs_backup(
     src: &Path,
     dest: &Path,
     excludes: &[String],
+    journal_mirror: Option<bool>,
 ) -> bool {
     let Ok(patterns) = excludes
         .iter()
@@ -701,10 +830,39 @@ pub(crate) fn check_local_source_needs_backup(
     if check_separate_directories(src, dest).is_err() {
         return true;
     }
+    if let Some(needed) = journal_mirror
+        .and_then(|mirror| git_journal_needs_backup(src, dest, excludes, &patterns, mirror, false))
+    {
+        return needed;
+    }
     visit_local_source_files(src, dest, &patterns, false, true, |src, meta, dest, _| {
         Ok(file_needs_copy(src, meta, dest, ContentCheck::MetadataOnly))
     })
     .unwrap_or(true)
+}
+
+fn git_journal_needs_backup(
+    src: &Path,
+    dest: &Path,
+    excludes: &[String],
+    patterns: &[Pattern],
+    mirror: bool,
+    check_extras: bool,
+) -> Option<bool> {
+    let pair = git_journal(
+        crate::journal::active()?,
+        src,
+        dest,
+        excludes,
+        patterns,
+        mirror,
+    )?;
+    pair.previously_verified().then(|| {
+        journal_matching_files(src, dest, &pair, check_extras, || {
+            local_tree(src, dest, patterns, false)
+        })
+        .is_none()
+    })
 }
 
 fn visit_local_source_files(
@@ -815,28 +973,89 @@ fn visit_local_source_files(
     }
 }
 
-pub fn should_copy_file(src: &Path, dest: &Path) -> bool {
+#[cfg(test)]
+fn should_copy_file(src: &Path, dest: &Path) -> bool {
     src.metadata().map_or(true, |meta| {
         file_needs_copy(src, &meta, dest, ContentCheck::AmbiguousTimestamps)
     })
 }
 
-pub(crate) fn should_sync_file(src: &Path, dest: &Path) -> bool {
-    src.metadata().map_or(true, |meta| {
-        file_needs_copy(src, &meta, dest, ContentCheck::MatchingTimestamps)
+fn file_needs_copy(src: &Path, src_meta: &fs::Metadata, dest: &Path, check: ContentCheck) -> bool {
+    fs::symlink_metadata(dest).map_or(true, |saved| {
+        metadata_needs_copy(src, src_meta, dest, &saved, check)
     })
 }
 
-fn file_needs_copy(src: &Path, src_meta: &fs::Metadata, dest: &Path, check: ContentCheck) -> bool {
-    let Ok(dest_meta) = fs::symlink_metadata(dest) else {
-        return true;
-    };
+// Windows directory enumeration returns the children's metadata in a single listing.
+// Load it only for directories with multiple requested files, and keep one directory in memory.
+#[derive(Default)]
+struct DestinationFiles {
+    parent: PathBuf,
+    entries: Option<HashMap<std::ffi::OsString, fs::Metadata>>,
+}
+
+impl DestinationFiles {
+    fn needs_copy(
+        &mut self,
+        src: &Path,
+        meta: &fs::Metadata,
+        dest: &Path,
+        check: ContentCheck,
+        directory_target: bool,
+    ) -> bool {
+        if cfg!(windows) && directory_target {
+            if let Some(saved) = self.listed_metadata(dest) {
+                return metadata_needs_copy(src, meta, dest, saved, check);
+            }
+        }
+        // Also handles distinct spelling of a name on case-insensitive volumes.
+        file_needs_copy(src, meta, dest, check)
+    }
+
+    fn listed_metadata(&mut self, dest: &Path) -> Option<&fs::Metadata> {
+        let parent = dest.parent()?;
+        if self.parent != parent {
+            self.parent = parent.to_owned();
+            self.entries = None;
+            return None;
+        }
+        let entries = self.entries.get_or_insert_with(|| {
+            fs::read_dir(parent)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let entry = item.ok()?;
+                    Some((entry.file_name(), entry.metadata().ok()?))
+                })
+                .collect()
+        });
+        entries.get(dest.file_name()?)
+    }
+}
+
+fn metadata_needs_copy(
+    src: &Path,
+    src_meta: &fs::Metadata,
+    dest: &Path,
+    dest_meta: &fs::Metadata,
+    check: ContentCheck,
+) -> bool {
     if !src_meta.is_file() || !dest_meta.is_file() || src_meta.len() != dest_meta.len() {
         return true;
     }
     let (Ok(s), Ok(d)) = (src_meta.modified(), dest_meta.modified()) else {
         return true;
     };
+    timestamps_need_copy(src, s, dest, d, check)
+}
+
+pub(crate) fn timestamps_need_copy(
+    src: &Path,
+    s: SystemTime,
+    dest: &Path,
+    d: SystemTime,
+    check: ContentCheck,
+) -> bool {
     let dest_nanos = FileTime::from_system_time(d).nanoseconds();
     if s == d {
         // Git の変更情報、引き継ぎ、秒単位の時刻では、メタデータの一致だけに頼らない。
@@ -932,9 +1151,14 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// ローカル無しリポジトリに対する `git clone --mirror` または `git remote update`
-fn remote_command(remote_url: &str, token: Option<&str>) -> Command {
+fn mirror_command(mirror: &Path) -> Command {
     let mut cmd = create_silent_command("git");
+    // Select the backup explicitly so Git can open it on volumes without ownership metadata.
+    cmd.arg("--git-dir").arg(mirror);
+    cmd
+}
+
+fn remote_command(mut cmd: Command, remote_url: &str, token: Option<&str>) -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0");
 
     // GitHub token が提供されている場合、Smart HTTP 用に Basic 認証ヘッダーを付与
@@ -970,12 +1194,14 @@ fn mirror_extras(
     mirror: &Path,
     token: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
-    let remote = git_output(remote_command(remote_url, token).args([
-        "ls-remote",
-        "--refs",
-        "--",
-        remote_url,
-    ]))?;
+    let remote = git_output(
+        remote_command(create_silent_command("git"), remote_url, token).args([
+            "ls-remote",
+            "--refs",
+            "--",
+            remote_url,
+        ]),
+    )?;
     let remote = std::str::from_utf8(&remote).map_err(|e| e.to_string())?;
     let names: HashSet<_> = remote
         .lines()
@@ -991,9 +1217,7 @@ fn mirror_extras(
         })
         .collect::<Result<_, _>>()?;
     let local = git_output(
-        create_silent_command("git")
-            .current_dir(mirror)
-            .args(["for-each-ref", "--format=%(objectname)%09%(refname)"]),
+        mirror_command(mirror).args(["for-each-ref", "--format=%(objectname)%09%(refname)"]),
     )?;
     let local = std::str::from_utf8(&local).map_err(|e| e.to_string())?;
     local
@@ -1055,18 +1279,19 @@ fn sync_remote_mirror(
             items: extras.iter().map(|(_, name)| name.clone()).collect(),
         })?;
     }
-    let mut cmd = remote_command(remote_url, token);
     if existing {
-        git_output(cmd.current_dir(mirror_dir).args([
-            "fetch",
-            "--atomic",
-            "--no-prune",
-            "--no-prune-tags",
-            "--no-tags",
-            "--",
-            remote_url,
-            "+refs/*:refs/*",
-        ]))?;
+        git_output(
+            remote_command(mirror_command(mirror_dir), remote_url, token).args([
+                "fetch",
+                "--atomic",
+                "--no-prune",
+                "--no-prune-tags",
+                "--no-tags",
+                "--",
+                remote_url,
+                "+refs/*:refs/*",
+            ]),
+        )?;
         if !extras.is_empty() {
             if mirror_extras(remote_url, mirror_dir, token)? != extras {
                 return Err(
@@ -1076,8 +1301,7 @@ fn sync_remote_mirror(
             let retired = sync::retirement_folder(mirror_dir)?;
             let refs: String = extras.iter().map(|(_, name)| format!("{name}\n")).collect();
             git_with_input(
-                create_silent_command("git")
-                    .current_dir(mirror_dir)
+                mirror_command(mirror_dir)
                     .args(["bundle", "create"])
                     .arg(retired.path().join("retired.bundle"))
                     .arg("--stdin"),
@@ -1089,11 +1313,7 @@ fn sync_remote_mirror(
                 .map(|(oid, name)| format!("delete {name} {oid}\n"))
                 .collect();
             git_with_input(
-                create_silent_command("git").current_dir(mirror_dir).args([
-                    "update-ref",
-                    "--no-deref",
-                    "--stdin",
-                ]),
+                mirror_command(mirror_dir).args(["update-ref", "--no-deref", "--stdin"]),
                 &deletes,
             )
             .map_err(|e| format!("{e} 退避先: {}", retired.display()))?;
@@ -1112,9 +1332,9 @@ fn sync_remote_mirror(
             .prefix(".mirror-")
             .tempdir_in(parent)
             .map_err(|e| e.to_string())?;
-        cmd.args(["clone", "--mirror", "--", remote_url])
-            .arg(partial_dir.path());
-        let output = cmd
+        let output = remote_command(create_silent_command("git"), remote_url, token)
+            .args(["clone", "--mirror", "--", remote_url])
+            .arg(partial_dir.path())
             .output()
             .map_err(|e| format!("git clone --mirror エラー: {}", e))?;
         if output.status.success() {
@@ -1237,12 +1457,70 @@ pub(crate) fn check_separate_directories(source: &Path, destination: &Path) -> i
     Ok(())
 }
 
+fn custom_excluded(rel: &Path, dir: bool, patterns: &[Pattern]) -> bool {
+    if dir {
+        let name = rel.file_name().unwrap_or_default().to_string_lossy();
+        if [
+            ".git",
+            "node_modules",
+            "target",
+            ".venv",
+            "venv",
+            "vendor",
+            ".cargo",
+            "$recycle.bin",
+            "system volume information",
+        ]
+        .iter()
+        .any(|v| name.eq_ignore_ascii_case(v))
+        {
+            return true;
+        }
+    }
+    if patterns.is_empty() {
+        return false;
+    }
+    let rel_name = rel.to_string_lossy().replace('\\', "/");
+    let dir_name = dir.then(|| format!("{rel_name}/"));
+    patterns
+        .iter()
+        .any(|p| p.matches(&rel_name) || dir_name.as_ref().is_some_and(|name| p.matches(name)))
+}
+
+fn custom_journal(
+    target: &CustomBackupTarget,
+    dest: &Path,
+    options: BackupOptions<'_>,
+) -> Option<crate::journal::Pair> {
+    let cache = options
+        .journal
+        .filter(|_| target.is_directory && !options.compare_contents)?;
+    let rules: Vec<_> = options
+        .excludes
+        .iter()
+        .chain(&target.custom_excludes)
+        .collect();
+    let patterns = rules
+        .iter()
+        .map(|p| Pattern::new(p))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    cache.pair(
+        Path::new(&target.path),
+        dest,
+        &serde_json::to_string(&rules).ok()?,
+        target.sync_deletions,
+        false,
+        |rel, dir| !custom_excluded(rel, dir, &patterns),
+    )
+}
+
 // Returns early when the visitor finds a difference during a status check.
 fn visit_custom_files(
     target: &CustomBackupTarget,
     dest_root: &Path,
     global_excludes: &[String],
-    mut visit: impl FnMut(&Path, &Path, bool) -> Result<bool, String>,
+    mut visit: impl FnMut(&Path, &Path, &fs::Metadata) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let src = Path::new(&target.path);
     if !target.is_directory {
@@ -1256,7 +1534,8 @@ fn visit_custom_files(
         let mut inputs = HashSet::new();
         for (i, source) in sources.iter().enumerate() {
             let source = Path::new(source);
-            if !source.is_file() {
+            let meta = fs::metadata(source).map_err(|e| format!("{}: {e}", source.display()))?;
+            if !meta.is_file() {
                 return Err(format!("ファイルを読み込めません: {}", source.display()));
             }
             let name = target
@@ -1270,9 +1549,9 @@ fn visit_custom_files(
                 return Err(format!("無効または重複している保存ファイル名: {name}"));
             }
             inputs.insert(source.canonicalize().map_err(|e| e.to_string())?);
-            pairs.push((source, dest_root.join(name)));
+            pairs.push((source, dest_root.join(name), meta));
         }
-        for (_, dest) in &pairs {
+        for (_, dest, _) in &pairs {
             if inputs.contains(&resolved_path(dest).map_err(|e| e.to_string())?) {
                 return Err(format!(
                     "コピー元と保存先が重なっています: {}",
@@ -1280,8 +1559,8 @@ fn visit_custom_files(
                 ));
             }
         }
-        for (src, dest) in pairs {
-            if visit(src, &dest, false)? {
+        for (src, dest, meta) in pairs {
+            if visit(src, &dest, &meta)? {
                 return Ok(true);
             }
         }
@@ -1303,43 +1582,26 @@ fn visit_custom_files(
         let path = entry.path();
         let rel = path.strip_prefix(src).map_err(|e| e.to_string())?;
         let dir = entry.file_type().is_dir();
-        if entry.depth() > 0 {
-            let name = entry.file_name().to_string_lossy();
-            let rel_name = rel.to_string_lossy().replace('\\', "/");
-            let skip_dir = dir
-                && [
-                    ".git",
-                    "node_modules",
-                    "target",
-                    ".venv",
-                    "venv",
-                    "vendor",
-                    ".cargo",
-                    "$recycle.bin",
-                    "system volume information",
-                ]
-                .iter()
-                .any(|v| name.eq_ignore_ascii_case(v));
-            if skip_dir
-                || patterns
-                    .iter()
-                    .any(|p| p.matches(&rel_name) || (dir && p.matches(&format!("{rel_name}/"))))
-            {
-                if dir {
-                    walker.skip_current_dir();
-                }
-                continue;
+        if entry.depth() > 0 && custom_excluded(rel, dir, &patterns) {
+            if dir {
+                walker.skip_current_dir();
             }
-        }
-        // Preserve the existing behavior for file symlinks. Never descend into directory links.
-        if !dir && !entry.file_type().is_file() && !path.is_file() {
             continue;
         }
+        // Preserve the existing behavior for file symlinks. Never descend into directory links.
+        let metadata = if dir || entry.file_type().is_file() {
+            entry.metadata().map_err(|e| e.to_string())?
+        } else {
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_file() => meta,
+                _ => continue,
+            }
+        };
         let dest = dest_root.join(rel);
         if dir && fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(format!("保存先がリンクです: {}", dest.display()));
         }
-        if visit(path, &dest, dir)? {
+        if visit(path, &dest, &metadata)? {
             return Ok(true);
         }
     }
@@ -1356,7 +1618,16 @@ fn perform_backup_custom_target_with_progress<F>(
 where
     F: FnMut(&str, usize, usize, usize, u64),
 {
-    backup_custom_target(target, backup_dest, global_excludes, &|_| Ok(()), on_step)
+    backup_custom_target(
+        target,
+        backup_dest,
+        BackupOptions {
+            excludes: global_excludes,
+            ..Default::default()
+        },
+        &|_| Ok(()),
+        on_step,
+    )
 }
 
 fn custom_tree(
@@ -1365,11 +1636,11 @@ fn custom_tree(
     excludes: &[String],
 ) -> Result<Tree, String> {
     let mut tree = Tree::new();
-    visit_custom_files(target, dest, excludes, |source, path, dir| {
+    visit_custom_files(target, dest, excludes, |source, path, meta| {
         let relative = path.strip_prefix(dest).map_err(|e| e.to_string())?;
         if !relative.as_os_str().is_empty() {
-            let entry = if dir {
-                if sync::is_link(&fs::symlink_metadata(source).map_err(|e| e.to_string())?) {
+            let entry = if meta.is_dir() {
+                if sync::is_link(meta) {
                     return Err(format!(
                         "コピー元のフォルダがリンクです: {}",
                         source.display()
@@ -1377,8 +1648,7 @@ fn custom_tree(
                 }
                 Entry::Directory
             } else {
-                Entry::file(&fs::metadata(source).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?
+                Entry::file(meta, false).map_err(|e| e.to_string())?
             };
             tree.insert(relative.to_owned(), entry);
         }
@@ -1387,10 +1657,49 @@ fn custom_tree(
     Ok(tree)
 }
 
+fn journal_matching_files(
+    src: &Path,
+    dest: &Path,
+    pair: &crate::journal::Pair,
+    mirror: bool,
+    read_source: impl FnOnce() -> Result<Tree, String>,
+) -> Option<usize> {
+    if !dest.is_dir() {
+        return None;
+    }
+    if let Some(count) = pair.unchanged() {
+        return Some(count);
+    }
+    let source = match &pair.source {
+        Some(v) => v.tree.clone(),
+        None => std::sync::Arc::new(read_source().ok()?),
+    };
+    let disk = match &pair.destination {
+        Some(v) => v.tree.clone(),
+        None => std::sync::Arc::new(sync::destination_tree(dest).ok()?),
+    };
+    if mirror && source.len() != disk.len() {
+        return None;
+    }
+    let mut count = 0;
+    for (path, entry) in source.iter() {
+        if entry.needs_copy(
+            disk.get(path),
+            &src.join(path),
+            &dest.join(path),
+            pair.verify(path),
+        ) {
+            return None;
+        }
+        count += usize::from(matches!(entry, Entry::File { .. }));
+    }
+    Some(count)
+}
+
 pub(crate) fn backup_custom_target<F>(
     target: &mut CustomBackupTarget,
     backup_dest: &str,
-    global_excludes: &[String],
+    options: BackupOptions<'_>,
     confirm: &ConfirmSync<'_>,
     mut on_step: F,
 ) -> BackupResult
@@ -1417,9 +1726,23 @@ where
         result.message = format!("保存先ディレクトリ ({base}) にアクセスできません。");
         return result;
     }
-    on_step("差分検査中...", 0, 0, 0, 0);
+    let source = Path::new(&target.path);
+    if target.is_directory {
+        if let Err(e) = check_separate_directories(source, &dest_root) {
+            result.message = e.to_string();
+            return result;
+        }
+    }
+    if target.is_directory && options.journal.is_some() && !options.compare_contents {
+        on_step("NTFS変更ジャーナルを確認中...", 0, 0, 0, 0);
+    }
+    let journal = custom_journal(target, &dest_root, options);
+    let journal_unchanged = journal.as_ref().and_then(|p| p.unchanged()).is_some();
     let mut created_directory = false;
     let outcome = if target.is_directory && target.sync_deletions {
+        if !journal_unchanged {
+            on_step("ファイル一覧を取得中...", 0, 0, 0, 0);
+        }
         let folder = FolderSync {
             name: &target.name,
             source: Path::new(&target.path),
@@ -1427,13 +1750,36 @@ where
             previous_scope: target.sync_scope.as_deref(),
             confirm,
             revision: None,
+            compare_contents: options.compare_contents,
+            journal: journal.as_ref(),
         };
         folder
-            .run(|| custom_tree(target, &dest_root, global_excludes), |_| {})
+            .run(
+                || custom_tree(target, &dest_root, options.excludes),
+                |stats| {
+                    on_step(
+                        if journal_unchanged {
+                            "変更ジャーナル確認済み"
+                        } else {
+                            "差分検査中..."
+                        },
+                        stats.checked,
+                        stats.skipped,
+                        stats.copied,
+                        stats.bytes,
+                    )
+                },
+            )
             .map(|sync| {
                 created_directory =
                     sync.changed || target.sync_scope.as_deref() != Some(&sync.scope);
                 result.message = sync_message(&sync);
+                if !created_directory && journal_unchanged {
+                    result.message = format!(
+                        "NTFS変更ジャーナル確認済み（{}件変更なし）",
+                        sync.stats.skipped
+                    );
+                }
                 result.files_checked = sync.stats.checked;
                 result.files_skipped = sync.stats.skipped;
                 result.source_files_copied = sync.stats.copied;
@@ -1441,17 +1787,50 @@ where
                 result.retired_entries = sync.retired;
                 target.sync_scope = Some(sync.scope);
             })
-    } else {
+    } else if let Some(count) = journal.as_ref().and_then(|p| {
+        let count = journal_matching_files(source, &dest_root, p, false, || {
+            custom_tree(target, &dest_root, options.excludes)
+        })?;
+        p.confirm(count);
+        Some(count)
+    }) {
         target.sync_scope = None;
-        visit_custom_files(target, &dest_root, global_excludes, |src, dest, dir| {
-            if dir {
+        result.files_checked = count;
+        result.files_skipped = count;
+        let step = if journal_unchanged {
+            "NTFS変更ジャーナル確認済み"
+        } else {
+            "差分検査完了"
+        };
+        result.message = format!("{step}（{count}件変更なし）");
+        on_step(step, count, count, 0, 0);
+        Ok(())
+    } else {
+        on_step("差分検査中...", 0, 0, 0, 0);
+        target.sync_scope = None;
+        let check = if options.compare_contents {
+            ContentCheck::MatchingTimestamps
+        } else {
+            ContentCheck::AmbiguousTimestamps
+        };
+        let mut listing = DestinationFiles::default();
+        visit_custom_files(target, &dest_root, options.excludes, |src, dest, meta| {
+            if meta.is_dir() {
                 if !dest.is_dir() {
                     fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
                     created_directory = true;
                 }
             } else {
                 result.files_checked += 1;
-                if should_copy_file(src, dest) {
+                let check = if journal
+                    .as_ref()
+                    .is_some_and(|p| dest.strip_prefix(&dest_root).is_ok_and(|r| p.verify(r)))
+                {
+                    ContentCheck::MatchingTimestamps
+                } else {
+                    check
+                };
+                if listing.needs_copy(src, meta, dest, check, target.is_directory) {
                     let bytes = copy_file_safely(src, dest)
                         .map_err(|e| format!("{}: {e}", src.display()))?;
                     result.source_files_copied += 1;
@@ -1543,9 +1922,49 @@ pub fn check_custom_target_needs_backup(
     backup_dest: &str,
     global_excludes: &[String],
 ) -> bool {
+    custom_target_needs_backup(
+        target,
+        backup_dest,
+        global_excludes,
+        crate::journal::active(),
+    )
+}
+
+fn custom_target_needs_backup(
+    target: &CustomBackupTarget,
+    backup_dest: &str,
+    global_excludes: &[String],
+    cache: Option<&crate::journal::Cache>,
+) -> bool {
     let Some(dest) = resolve_custom_target_dest_root(target, backup_dest) else {
         return true;
     };
+    if target.is_directory && check_separate_directories(Path::new(&target.path), &dest).is_err() {
+        return true;
+    }
+    if let Some(pair) = custom_journal(
+        target,
+        &dest,
+        BackupOptions {
+            excludes: global_excludes,
+            journal: cache,
+            compare_contents: false,
+        },
+    ) {
+        if pair.previously_verified() {
+            let source = Path::new(&target.path);
+            if target.sync_deletions
+                && !sync::folder_scope(source, &dest, None)
+                    .is_ok_and(|s| target.sync_scope.as_deref() == Some(s.as_str()))
+            {
+                return true;
+            }
+            return journal_matching_files(source, &dest, &pair, target.sync_deletions, || {
+                custom_tree(target, &dest, global_excludes)
+            })
+            .is_none();
+        }
+    }
     if target.is_directory && target.sync_deletions {
         let source = Path::new(&target.path);
         return sync::folder_scope(source, &dest, None).map_or(true, |scope| {
@@ -1555,13 +1974,18 @@ pub fn check_custom_target_needs_backup(
                     .unwrap_or(true)
         });
     }
-    visit_custom_files(target, &dest, global_excludes, |src, dest, dir| {
-        Ok(if dir {
+    let mut listing = DestinationFiles::default();
+    visit_custom_files(target, &dest, global_excludes, |src, dest, meta| {
+        Ok(if meta.is_dir() {
             !dest.is_dir()
         } else {
-            src.metadata().map_or(true, |meta| {
-                file_needs_copy(src, &meta, dest, ContentCheck::MetadataOnly)
-            })
+            listing.needs_copy(
+                src,
+                meta,
+                dest,
+                ContentCheck::MetadataOnly,
+                target.is_directory,
+            )
         })
     })
     .unwrap_or(true)
@@ -1572,6 +1996,9 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
+    #[cfg(windows)]
+    mod ntfs;
+    mod timing;
 
     #[test]
     fn test_differential_copy_skips_unchanged_files() {
@@ -1839,6 +2266,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local unchanged-folder timing"]
+    fn time_unchanged_custom_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let base = temp.path().join("backup");
+        fs::create_dir(&base).unwrap();
+        let data = vec![0x5a; 64 * 1024];
+        let mtime = FileTime::from_unix_time(1_700_000_000, 123_456_700);
+        for group in 0..32 {
+            let dir = source.join(group.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            for index in 0..32 {
+                let file = dir.join(format!("{index}.bin"));
+                fs::write(&file, &data).unwrap();
+                set_file_mtime(&file, mtime).unwrap();
+            }
+        }
+        let mut target = custom_folder(&source);
+        let base = base.to_str().unwrap();
+        for sync in [false, true] {
+            target.sync_deletions = sync;
+            let run = |t: &mut CustomBackupTarget| {
+                perform_backup_custom_target_with_progress(t, base, &[], |_, _, _, _, _| {})
+            };
+            assert!(run(&mut target).success);
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let result = run(&mut target);
+                assert!(result.success && result.skipped, "{}", result.message);
+                assert_eq!(result.files_skipped, 1024);
+                eprintln!("sync_deletions={sync}: {:?}", started.elapsed());
+            }
+        }
+    }
+
+    #[test]
     fn safely_replaces_readonly_files_and_keeps_old_copy_on_error() {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("source");
@@ -1856,6 +2319,64 @@ mod tests {
         assert_eq!(temp.path().read_dir().unwrap().count(), 2);
         remove_file_safely(&src).unwrap();
         remove_file_safely(&dest).unwrap();
+    }
+
+    #[test]
+    fn custom_backup_compares_ambiguous_times_and_respects_content_check_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let base = temp.path().join("backup");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&base).unwrap();
+        let src = source.join("file");
+        fs::write(&src, b"new").unwrap();
+        let precise = FileTime::from_unix_time(30, 123_456_700);
+        let coarse = FileTime::from_unix_time(30, 0);
+        let mut target = custom_folder(&source);
+        let base = base.to_str().unwrap();
+        let dest_root = resolve_custom_target_dest_root(&target, base).unwrap();
+        fs::create_dir_all(&dest_root).unwrap();
+        let dest = dest_root.join("file");
+        let run = |target: &mut CustomBackupTarget, compare_contents| {
+            let mut checked = 0;
+            let result = backup_custom_target(
+                target,
+                base,
+                BackupOptions {
+                    excludes: &[],
+                    compare_contents,
+                    journal: None,
+                },
+                &|_| Ok(()),
+                |_, n, _, _, _| checked = n,
+            );
+            assert!(result.success, "{}", result.message);
+            if target.sync_deletions {
+                assert_eq!(checked, 1);
+            }
+            result
+        };
+        for sync in [true, false] {
+            target.sync_deletions = sync;
+            fs::write(&dest, b"old").unwrap();
+            set_file_mtime(&src, precise).unwrap();
+            set_file_mtime(&dest, precise).unwrap();
+            if sync {
+                // Existing destination on the first confirmed sync gets a full comparison.
+                assert_eq!(run(&mut target, false).source_files_copied, 1);
+                fs::write(&dest, b"old").unwrap();
+                set_file_mtime(&dest, precise).unwrap();
+            }
+            assert!(run(&mut target, false).skipped);
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+            assert_eq!(run(&mut target, true).source_files_copied, 1);
+            assert_eq!(fs::read(&dest).unwrap(), b"new");
+            fs::write(&dest, b"old").unwrap();
+            set_file_mtime(&src, coarse).unwrap();
+            set_file_mtime(&dest, coarse).unwrap();
+            assert_eq!(run(&mut target, false).source_files_copied, 1);
+            assert_eq!(fs::read(&dest).unwrap(), b"new");
+        }
     }
 
     #[test]
@@ -1940,7 +2461,7 @@ mod tests {
         let cancelled = backup_custom_target(
             &mut target,
             base,
-            &[],
+            BackupOptions::default(),
             &|plan| {
                 assert_eq!(plan.items, ["stale"]);
                 Err(sync::CANCELLED.into())
@@ -1954,7 +2475,7 @@ mod tests {
         let first = backup_custom_target(
             &mut target,
             base,
-            &[],
+            BackupOptions::default(),
             &|plan| {
                 assert_eq!(plan.items, ["stale"]);
                 Ok(())
@@ -1977,7 +2498,7 @@ mod tests {
         let second = backup_custom_target(
             &mut target,
             base,
-            &[],
+            BackupOptions::default(),
             &|_| panic!("already confirmed"),
             |_, _, _, _, _| {},
         );
@@ -2005,7 +2526,7 @@ mod tests {
         let unstable = backup_custom_target(
             &mut target,
             base,
-            &[],
+            BackupOptions::default(),
             &|_| {
                 fs::write(source.join("new-file"), b"appeared").unwrap();
                 Ok(())
@@ -2021,6 +2542,82 @@ mod tests {
         assert!(retry.success, "{}", retry.message);
         assert_eq!(fs::read(dest.join("shape/inside")).unwrap(), b"nested");
         assert!(!dest.join("only-in-backup").exists());
+    }
+
+    #[test]
+    fn failed_parallel_copy_does_not_publish_a_partial_first_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let base = temp.path().join("backup");
+        fs::create_dir_all(source.join("nested/empty")).unwrap();
+        fs::create_dir(&base).unwrap();
+        for i in 0..80 {
+            fs::write(source.join(format!("{i:02}")), i.to_string()).unwrap();
+        }
+        let mut target = custom_folder(&source);
+        target.sync_deletions = true;
+        let base = base.to_str().unwrap();
+        let dest = resolve_custom_target_dest_root(&target, base).unwrap();
+        let failed = backup_custom_target(
+            &mut target,
+            base,
+            BackupOptions::default(),
+            &|_| {
+                fs::remove_file(source.join("71")).unwrap();
+                Ok(())
+            },
+            |_, _, _, _, _| {},
+        );
+        assert!(!failed.success);
+        assert!(!dest.exists());
+        assert!(target.sync_scope.is_none());
+        assert!(fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .next()
+            .is_none());
+
+        let retry =
+            perform_backup_custom_target_with_progress(&mut target, base, &[], |_, _, _, _, _| {});
+        assert!(retry.success, "{}", retry.message);
+        assert_eq!(retry.source_files_copied, 79);
+        assert!(dest.join("nested/empty").is_dir());
+        assert_eq!(fs::read(dest.join("79")).unwrap(), b"79");
+    }
+
+    #[test]
+    fn confirmed_unchanged_sync_walks_the_source_only_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(source.join("file"), "same").unwrap();
+        copy_file_safely(&source.join("file"), &destination.join("file")).unwrap();
+        let scope = sync::folder_scope(&source, &destination, None).unwrap();
+        let target = custom_folder(&source);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let walks = AtomicUsize::new(0);
+        let outcome = FolderSync {
+            name: &target.name,
+            source: &source,
+            destination: &destination,
+            previous_scope: Some(&scope),
+            revision: None,
+            compare_contents: false,
+            journal: None,
+            confirm: &|_| panic!("scope already confirmed"),
+        }
+        .run(
+            || {
+                walks.fetch_add(1, Ordering::Relaxed);
+                custom_tree(&target, &destination, &[])
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(walks.load(Ordering::Relaxed), 1);
+        assert_eq!(outcome.stats.skipped, 1);
+        assert!(!outcome.changed);
     }
 
     #[test]
@@ -2206,7 +2803,7 @@ mod tests {
         let synced = perform_backup_single_with_progress(
             &synced,
             dest_str,
-            &[],
+            BackupOptions::default(),
             None,
             &mut state,
             &|plan| {
@@ -2327,10 +2924,15 @@ mod tests {
 
     #[test]
     fn mirrors_remote_refs_through_initial_clone_and_updates() {
+        use crate::matcher::match_repositories;
+        use crate::models::{GitHubRepo, RepoSyncStatus};
+
         let temp = tempfile::tempdir().unwrap();
         let remote = temp.path().join("origin");
-        let mirror = temp.path().join("mirror.git");
+        let destination = temp.path().join("backup with spaces");
+        let backup_dest = destination.to_str().unwrap();
         fs::create_dir(&remote).unwrap();
+        fs::create_dir(&destination).unwrap();
         let git = |dir: &Path, args: &[&str]| {
             let out = create_silent_command("git")
                 .current_dir(dir)
@@ -2355,21 +2957,84 @@ mod tests {
         git(&remote, &["init"]);
         git(&remote, &["commit", "--allow-empty", "-m", "first"]);
         git(&remote, &["branch", "old"]);
-        let url = remote.to_str().unwrap();
-        sync_remote_mirror(url, &mirror, None, true, None).unwrap();
+        let github = [GitHubRepo {
+            name: "test-repo".into(),
+            owner: "test-owner".into(),
+            clone_url: remote.to_str().unwrap().into(),
+            ssh_url: String::new(),
+            default_branch: "main".into(),
+            is_private: false,
+            is_archived: false,
+            is_fork: false,
+            updated_at: "2000-01-01T00:00:00Z".into(),
+            visibility: "public".into(),
+        }];
+        let current = |state: &BackupStateMap| {
+            match_repositories(&github, &[], state, Some(backup_dest))
+                .pop()
+                .unwrap()
+        };
+        let mut state = BackupStateMap::new();
+        let repo = current(&state);
+        assert_eq!(repo.status, RepoSyncStatus::BackupNeeded);
+        let (_, mirror) = output_paths(&repo, &destination, None).unwrap();
+        let result = perform_backup_single(&repo, backup_dest, &[], None, &mut state);
+        assert!(result.success, "{}", result.message);
         assert_eq!(git(&remote, &["show-ref"]), git(&mirror, &["show-ref"]));
+
+        let old_discovery = create_silent_command("git")
+            .current_dir(&mirror)
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .args(["-c", "safe.directory=", "show-ref"])
+            .output()
+            .unwrap();
+        assert!(!old_discovery.status.success());
+        let explicit_refs = git_output(
+            mirror_command(&mirror)
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+                .args(["-c", "safe.directory=", "show-ref"]),
+        )
+        .unwrap();
+        assert_eq!(git(&remote, &["show-ref"]), explicit_refs);
+
         git(&remote, &["branch", "-D", "old"]);
         git(&remote, &["commit", "--allow-empty", "-m", "second"]);
-        sync_remote_mirror(url, &mirror, None, false, None).unwrap();
+        let mut additive = current(&state);
+        additive.sync_deletions = false;
+        additive.set_needs_backup(true);
+        let result = perform_backup_single(&additive, backup_dest, &[], None, &mut state);
+        assert!(result.success, "{}", result.message);
         assert_ne!(git(&remote, &["show-ref"]), git(&mirror, &["show-ref"]));
-        let preview = |preview: sync::SyncPreview| {
-            assert_eq!(preview.items, ["refs/heads/old"]);
-            Ok(())
-        };
-        let (_, retired) =
-            sync_remote_mirror(url, &mirror, None, true, Some(("test", &preview))).unwrap();
-        assert_eq!(retired, 1);
+
+        let result = perform_backup_single_with_progress(
+            &current(&state),
+            backup_dest,
+            BackupOptions::default(),
+            None,
+            &mut state,
+            &|preview| {
+                assert_eq!(preview.items, ["refs/heads/old"]);
+                Ok(())
+            },
+            |_, _, _, _, _| {},
+        );
+        assert!(result.success, "{}", result.message);
+        assert_eq!(result.retired_entries, 1);
         assert_eq!(git(&remote, &["show-ref"]), git(&mirror, &["show-ref"]));
+        let repo = current(&state);
+        assert_eq!(repo.status, RepoSyncStatus::RemoteOnly);
+        assert_eq!(
+            repo.github_mirror_last_fetched.as_deref(),
+            Some(result.timestamp.as_str())
+        );
+        assert!(!repo_sync_needed(
+            &repo,
+            &destination,
+            state.get(&repo.id),
+            &[],
+            true,
+        ));
+
         let recovery = fs::read_dir(sync::retirement_parent(&mirror).unwrap())
             .unwrap()
             .find(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())

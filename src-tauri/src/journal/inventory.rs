@@ -1,0 +1,372 @@
+use super::{ntfs, Cache, Child, Identity, View};
+use crate::sync::{Entry, Tree};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Serialize, Deserialize)]
+struct Listing {
+    id: u64,
+    children: Vec<Child>,
+}
+#[derive(Serialize, Deserialize)]
+struct DiskIndex {
+    identity: Identity,
+    policy: String,
+    cursor: i64,
+    token: String,
+    dirs: BTreeMap<PathBuf, Listing>,
+}
+
+pub(super) struct Index {
+    disk: DiskIndex,
+    dir_ids: HashMap<u64, PathBuf>,
+    // Include all in-scope hard links, even when the journal names an external parent.
+    parents: HashMap<u64, Vec<u64>>,
+    view: View,
+}
+
+// A restart only needs membership, the root identity and a continuous USN range.
+// Load names, timestamps and parent relationships on the first relevant change.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Checkpoint {
+    identity: Identity,
+    policy: String,
+    token: String,
+    cursor: i64,
+    members: Vec<u64>,
+}
+
+pub(super) enum StoredIndex {
+    Full(Index),
+    Resume(Checkpoint),
+}
+
+impl StoredIndex {
+    fn cursor(&self) -> i64 {
+        match self {
+            Self::Full(i) => i.disk.cursor,
+            Self::Resume(c) => c.cursor,
+        }
+    }
+
+    fn unchanged(&mut self, volume: &ntfs::Volume, policy: &str, token: &str) -> io::Result<bool> {
+        let (identity, rules, version, cursor) = match self {
+            Self::Full(i) => (
+                &i.disk.identity,
+                &i.disk.policy,
+                &i.disk.token,
+                i.disk.cursor,
+            ),
+            Self::Resume(c) => (&c.identity, &c.policy, &c.token, c.cursor),
+        };
+        if identity != &volume.identity || rules != policy || version != token {
+            return Ok(false);
+        }
+        let contains = |id: u64| match &*self {
+            Self::Full(i) => i.dir_ids.contains_key(&id) || i.parents.contains_key(&id),
+            Self::Resume(c) => c.members.binary_search(&id).is_ok(),
+        };
+        let mut changed = false;
+        volume.replay(cursor, |id, parent, _| {
+            changed |= contains(id) || contains(parent)
+        })?;
+        if !changed {
+            match self {
+                Self::Full(i) => i.disk.cursor = volume.end,
+                Self::Resume(c) => c.cursor = volume.end,
+            }
+        }
+        Ok(!changed)
+    }
+}
+
+fn load_checked<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let data = std::fs::read(path).ok()?;
+    let (digest, body) = data.split_at_checked(64)?;
+    if format!("{:x}", Sha256::digest(body)).as_bytes() != digest {
+        return None;
+    }
+    serde_json::from_slice(body).ok()
+}
+
+fn save_checked(path: &Path, value: &impl Serialize) {
+    if let Ok(body) = serde_json::to_string(value) {
+        let digest = Sha256::digest(body.as_bytes());
+        let _ = crate::config::write_atomic(path, &format!("{digest:x}{body}"));
+    }
+}
+
+fn invalid() -> io::Error {
+    io::Error::from(io::ErrorKind::InvalidData)
+}
+
+impl Index {
+    fn materialize(
+        disk: DiskIndex,
+        git_dirs: bool,
+        delta: Option<(String, Arc<HashSet<PathBuf>>)>,
+    ) -> io::Result<Self> {
+        let mut tree = Tree::new();
+        let mut dir_ids = HashMap::new();
+        let mut parents = HashMap::<u64, Vec<u64>>::new();
+        for (path, listing) in &disk.dirs {
+            if dir_ids.insert(listing.id, path.clone()).is_some() {
+                return Err(invalid());
+            }
+            for c in &listing.children {
+                let child = path.join(&c.name);
+                if c.dir {
+                    if !git_dirs {
+                        tree.insert(child, Entry::Directory);
+                    }
+                } else {
+                    parents.entry(c.id).or_default().push(listing.id);
+                    const EPOCH: u64 = 116444736000000000;
+                    let ticks = c.modified.abs_diff(EPOCH);
+                    let time = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+                    let modified = if c.modified >= EPOCH {
+                        UNIX_EPOCH.checked_add(time)
+                    } else {
+                        UNIX_EPOCH.checked_sub(time)
+                    }
+                    .ok_or_else(invalid)?;
+                    if git_dirs {
+                        for parent in child
+                            .ancestors()
+                            .skip(1)
+                            .take_while(|p| !p.as_os_str().is_empty())
+                        {
+                            tree.insert(parent.to_owned(), Entry::Directory);
+                        }
+                    }
+                    tree.insert(
+                        child,
+                        Entry::File {
+                            size: c.size,
+                            modified,
+                            git_dirty: false,
+                        },
+                    );
+                }
+            }
+        }
+        let view = View {
+            tree: Arc::new(tree),
+            token: disk.token.clone(),
+            delta,
+        };
+        Ok(Self {
+            disk,
+            dir_ids,
+            parents,
+            view,
+        })
+    }
+
+    fn dirty(&self, volume: &ntfs::Volume) -> io::Result<HashSet<PathBuf>> {
+        if volume.identity != self.disk.identity {
+            return Err(invalid());
+        }
+        let mut dirs = HashSet::new();
+        let mut topology = false;
+        volume.replay(self.disk.cursor, |id, parent, _reason| {
+            if self.dir_ids.contains_key(&id) {
+                topology = true;
+            }
+            if let Some(p) = self.dir_ids.get(&parent) {
+                dirs.insert(p.clone());
+            }
+            if let Some(links) = self.parents.get(&id) {
+                for link in links {
+                    dirs.insert(self.dir_ids[link].clone());
+                }
+            }
+        })?;
+        if topology {
+            Err(invalid())
+        } else {
+            Ok(dirs)
+        }
+    }
+
+    fn scan(
+        root: &Path,
+        volume: &ntfs::Volume,
+        policy: &str,
+        git_dirs: bool,
+        include: &impl Fn(&Path, bool) -> bool,
+    ) -> io::Result<Self> {
+        let mut pending = vec![(PathBuf::new(), volume.identity.root)];
+        let mut dirs = BTreeMap::new();
+        while let Some((path, id)) = pending.pop() {
+            let children = ntfs::children(root, &path, id, include)?;
+            pending.extend(
+                children
+                    .iter()
+                    .filter(|c| c.dir)
+                    .map(|c| (path.join(&c.name), c.id)),
+            );
+            dirs.insert(path, Listing { id, children });
+        }
+        Self::materialize(
+            DiskIndex {
+                identity: volume.identity.clone(),
+                policy: policy.to_owned(),
+                cursor: volume.end,
+                token: uuid::Uuid::new_v4().to_string(),
+                dirs,
+            },
+            git_dirs,
+            None,
+        )
+    }
+
+    fn update(
+        mut self,
+        root: &Path,
+        volume: &ntfs::Volume,
+        git_dirs: bool,
+        include: &impl Fn(&Path, bool) -> bool,
+    ) -> io::Result<(Self, bool)> {
+        let dirty = self.dirty(volume)?;
+        self.disk.cursor = volume.end;
+        if dirty.is_empty() {
+            return Ok((self, false));
+        }
+        for path in &dirty {
+            let listing = self.disk.dirs.get_mut(path).ok_or_else(invalid)?;
+            let children = ntfs::children(root, path, listing.id, include)?;
+            let dirs = |children: &[Child]| {
+                children
+                    .iter()
+                    .filter(|c| c.dir)
+                    .map(|c| (c.id, c.name.clone()))
+                    .collect::<HashSet<_>>()
+            };
+            if dirs(&children) != dirs(&listing.children) {
+                return Err(invalid());
+            }
+            listing.children = children;
+        }
+        let previous = std::mem::replace(&mut self.disk.token, uuid::Uuid::new_v4().to_string());
+        Ok((
+            Self::materialize(self.disk, git_dirs, Some((previous, Arc::new(dirty))))?,
+            true,
+        ))
+    }
+
+    fn load(path: &Path, git_dirs: bool) -> Option<Self> {
+        Self::materialize(load_checked(path)?, git_dirs, None).ok()
+    }
+    fn save(&self, path: &Path) {
+        save_checked(path, &self.disk);
+        self.save_checkpoint(&path.with_extension("resume"));
+    }
+
+    fn save_checkpoint(&self, path: &Path) {
+        let mut members: Vec<_> = self
+            .dir_ids
+            .keys()
+            .chain(self.parents.keys())
+            .copied()
+            .collect();
+        members.sort_unstable();
+        save_checked(
+            path,
+            &Checkpoint {
+                identity: self.disk.identity.clone(),
+                policy: self.disk.policy.clone(),
+                token: self.disk.token.clone(),
+                cursor: self.disk.cursor,
+                members,
+            },
+        );
+    }
+}
+
+impl Cache {
+    pub(super) fn unchanged_at(&self, root: &Path, key: &str, policy: &str, token: &str) -> bool {
+        let Some(volume) = ntfs::Volume::open(root).ok() else {
+            return false;
+        };
+        let Ok(mut roots) = self.roots.lock() else {
+            return false;
+        };
+        let index = match roots.entry(key.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let path = self.dir.join(format!("root-{key}.resume"));
+                let Some(checkpoint) = load_checked(&path) else {
+                    return false;
+                };
+                e.insert(StoredIndex::Resume(checkpoint))
+            }
+        };
+        let previous = index.cursor();
+        let clean = index.unchanged(&volume, policy, token).unwrap_or(false);
+        // Periodically persist progress through unrelated volume traffic so that a
+        // busy volume does not force a reindex at the next application restart.
+        if clean && (previous >> 22) != (volume.end >> 22) {
+            let path = self.dir.join(format!("root-{key}.resume"));
+            match index {
+                StoredIndex::Full(i) => i.save_checkpoint(&path),
+                StoredIndex::Resume(c) => save_checked(&path, c),
+            }
+        }
+        clean
+    }
+
+    pub(super) fn observe(
+        &self,
+        root: &Path,
+        key: &str,
+        policy: &str,
+        git_dirs: bool,
+        include: &impl Fn(&Path, bool) -> bool,
+    ) -> Option<View> {
+        let volume = ntfs::Volume::open(root).ok()?;
+        let path = self.dir.join(format!("root-{key}.json"));
+        let mut roots = self.roots.lock().ok()?;
+        let prev = match roots.remove(key) {
+            Some(StoredIndex::Full(index)) => Some(index),
+            state => Index::load(&path, git_dirs).map(|mut i| {
+                if let Some(StoredIndex::Resume(c)) = state {
+                    if c.token == i.disk.token && c.identity == i.disk.identity {
+                        i.disk.cursor = i.disk.cursor.max(c.cursor);
+                    }
+                }
+                i
+            }),
+        }
+        .filter(|index| index.disk.policy == policy);
+        let (mut index, rebuilt) =
+            match prev.and_then(|i| i.update(root, &volume, git_dirs, include).ok()) {
+                Some(pair) => pair,
+                None => (
+                    Index::scan(root, &volume, policy, git_dirs, include).ok()?,
+                    true,
+                ),
+            };
+        if rebuilt {
+            // Anchor before enumeration and reject changes that raced any directory read.
+            let end = ntfs::Volume::open(root).ok()?;
+            if !index.dirty(&end).ok()?.is_empty() {
+                return None;
+            }
+            index.disk.cursor = end.end;
+            index.save(&path);
+        }
+        let view = View {
+            tree: index.view.tree.clone(),
+            token: index.view.token.clone(),
+            delta: index.view.delta.clone(),
+        };
+        roots.insert(key.to_owned(), StoredIndex::Full(index));
+        Some(view)
+    }
+}

@@ -235,6 +235,18 @@
 
         <div class="section">
           <div class="section-title">
+            <Filter size={13} class="sec-icon" />
+            <h3>差分検査</h3>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" bind:checked={localConfig.compareFileContents} />
+            <span>バックアップ実行時にファイルの内容も毎回照合する</span>
+          </label>
+          <p class="section-desc">Windowsでは、利用可能なNTFS変更ジャーナルでフォルダーの変更を追跡します。それ以外はサイズと更新日時を確認します。この設定を有効にすると、サイズと更新日時が一致するファイルも毎回読み取って照合します。</p>
+        </div>
+
+        <div class="section">
+          <div class="section-title">
             <Trash2 size={13} class="sec-icon" />
             <h3>退避ファイルの保管期間</h3>
           </div>

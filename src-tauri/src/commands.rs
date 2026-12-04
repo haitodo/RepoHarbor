@@ -1,6 +1,6 @@
 use crate::backup::{
     backup_custom_target, check_custom_target_needs_backup, perform_backup_single_with_progress,
-    repo_sync_needed, resolve_custom_target_dest_root, resolved_path,
+    repo_sync_needed, resolve_custom_target_dest_root, resolved_path, BackupOptions,
 };
 use crate::config;
 use crate::github::fetch_github_repositories;
@@ -450,7 +450,11 @@ pub async fn backup_targets(
                             perform_backup_single_with_progress(
                                 &updated,
                                 &backup_dest,
-                                excludes,
+                                BackupOptions {
+                                    excludes,
+                                    journal: crate::journal::active(),
+                                    compare_contents: config.compare_file_contents,
+                                },
                                 config.github_token.as_deref(),
                                 &mut state,
                                 &confirm,
@@ -562,7 +566,11 @@ pub async fn backup_targets(
                 backup_custom_target(
                     target,
                     &backup_dest,
-                    &config.custom_exclude_patterns,
+                    BackupOptions {
+                        excludes: &config.custom_exclude_patterns,
+                        journal: crate::journal::active(),
+                        compare_contents: config.compare_file_contents,
+                    },
                     &confirm,
                     |step, checked, skipped, copied, bytes| {
                         let _ = app_handle.emit(

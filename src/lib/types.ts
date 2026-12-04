@@ -40,6 +40,7 @@ export interface AppConfig {
     excludeForks: boolean;
     excludeArchived: boolean;
     customExcludePatterns: string[];
+    compareFileContents: boolean;
     // 表示形式の選択肢 ('grid' | 'compact' | 'table')
     viewMode?: 'grid' | 'compact' | 'table';
     customTargets?: CustomBackupTarget[];

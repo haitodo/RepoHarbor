@@ -31,6 +31,7 @@
     excludeForks: false,
     excludeArchived: false,
     customExcludePatterns: [],
+    compareFileContents: false,
     viewMode: 'grid',
     customTargets: []
   };

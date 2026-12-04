@@ -88,6 +88,8 @@ pub struct AppConfig {
     pub exclude_archived: bool,
     /// ファイル/フォルダコピー時に追加で除外する Glob パターン一覧
     pub custom_exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub compare_file_contents: bool,
     /// 前回選択した表示モード (grid | compact | table)
     #[serde(default = "default_view_mode")]
     pub view_mode: String,
@@ -132,6 +134,7 @@ impl Default for AppConfig {
             github_token: None,
             exclude_forks: false,
             exclude_archived: false,
+            compare_file_contents: false,
             custom_exclude_patterns: vec![
                 "node_modules/**".to_string(),
                 "target/**".to_string(),
