@@ -135,6 +135,26 @@ pub fn match_with_excludes(
     excludes: &[String],
     check_local_files: bool,
 ) -> Vec<MatchedRepo> {
+    match_with_catalog(
+        github_repos,
+        local_repos,
+        backup_state,
+        backup_dest,
+        excludes,
+        check_local_files,
+        None,
+    )
+}
+
+pub(crate) fn match_with_catalog(
+    github_repos: &[GitHubRepo],
+    local_repos: &[LocalRepo],
+    backup_state: &BackupStateMap,
+    backup_dest: Option<&str>,
+    excludes: &[String],
+    check_local_files: bool,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> Vec<MatchedRepo> {
     let mut remotes: HashMap<_, _> = github_repos
         .iter()
         .map(|g| (format!("{}/{}", g.owner, g.name).to_lowercase(), g))
@@ -309,6 +329,7 @@ pub fn match_with_excludes(
                         &source,
                         excludes,
                         (!local.is_dirty).then_some(state.is_some_and(|s| s.sync_scope.is_some())),
+                        catalog,
                     );
                 }
             }

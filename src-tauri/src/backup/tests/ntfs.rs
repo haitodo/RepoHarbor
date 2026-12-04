@@ -159,7 +159,7 @@ fn ntfs_tracks_both_sides_through_folder_backup() {
             result
         };
         let needed = |target: &CustomBackupTarget| {
-            custom_target_needs_backup(target, base, &[], Some(&cache))
+            custom_target_needs_backup(target, base, &[], Some(&cache), None)
         };
 
         assert_eq!(run(&mut target, false).source_files_copied, 1);
@@ -195,5 +195,73 @@ fn ntfs_tracks_both_sides_through_folder_backup() {
         let result = run(&mut target, false);
         assert_eq!(result.retired_entries, usize::from(mirror));
         assert_eq!(dest.join("moved/doc").exists(), !mirror);
+    }
+}
+
+#[test]
+#[ignore = "requires a readable, active NTFS journal"]
+fn ntfs_and_catalog_skip_destination_reads_until_strict_mode() {
+    use crate::catalog::{Catalog, DESTINATION_READS};
+
+    for mirror in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let base = temp.path().join("backup");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&base).unwrap();
+        let stamp = FileTime::from_unix_time(1_700_000_000, 0);
+        let write = |path: &Path, bytes: &[u8]| {
+            fs::write(path, bytes).unwrap();
+            set_file_mtime(path, stamp).unwrap();
+        };
+        let keep = source.join("keep");
+        let edit = source.join("edit");
+        write(&keep, b"stay");
+        write(&edit, b"one!");
+
+        let mut target = custom_folder(&source);
+        target.sync_deletions = mirror;
+        let base_str = base.to_str().unwrap();
+        let dest = resolve_custom_target_dest_root(&target, base_str).unwrap();
+        let cache = crate::journal::Cache::new(temp.path().join("cache"));
+
+        let run = |t: &mut CustomBackupTarget, strict: bool| {
+            let _lock = crate::state::lock_repository_destination(&base).unwrap();
+            let catalog = Catalog::open(&base).unwrap();
+            DESTINATION_READS.set(0);
+            let res = backup_custom_target(
+                t,
+                base_str,
+                BackupOptions {
+                    journal: Some(&cache),
+                    catalog: Some(&catalog),
+                    compare_contents: strict,
+                    ..Default::default()
+                },
+                &|_| Ok(()),
+                |_, _, _, _, _| {},
+            );
+            assert!(res.success, "{}", res.message);
+            catalog.commit().unwrap();
+            (res.source_files_copied, DESTINATION_READS.get())
+        };
+
+        assert_eq!(run(&mut target, false).0, 2);
+        // Initial journal seeding uses the saved catalog without re-reading destination.
+        assert_eq!(run(&mut target, false), (0, 0));
+
+        // Source-side same-size/same-time edit must use the catalog without reading destination,
+        // and the follow-up run after copying must also avoid destination reads.
+        write(&edit, b"two!");
+        assert_eq!(run(&mut target, false), (1, 0));
+        assert_eq!(fs::read(dest.join("edit")).unwrap(), b"two!");
+        assert_eq!(run(&mut target, false), (0, 0));
+
+        // Strict mode bypasses the catalog and repairs destination corruption.
+        write(&dest.join("keep"), b"bad!");
+        let (copied, dest_reads) = run(&mut target, true);
+        assert_eq!(copied, 1);
+        assert!(dest_reads >= 1);
+        assert_eq!(fs::read(dest.join("keep")).unwrap(), b"stay");
     }
 }

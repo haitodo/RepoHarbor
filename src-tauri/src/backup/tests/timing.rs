@@ -13,6 +13,13 @@ fn time_existing_folder_comparisons() {
         .join("com.mogfc.repoharbor/config.json");
     let cfg: crate::models::AppConfig = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
     assert!(!cfg.compare_file_contents);
+    // A temporary catalog outside the backup allows two separate test processes
+    // to measure a restart without writing to any of the user's backup files.
+    let load = Instant::now();
+    let catalog = std::env::var_os("REPOHARBOR_MEASURE_CATALOG").map(|p| {
+        crate::catalog::Catalog::load(Path::new(&cfg.backup_destination), p.into()).unwrap()
+    });
+    eprintln!("open catalog: {:?}", load.elapsed());
     let targets: Vec<_> = names
         .split(',')
         .map(|name| {
@@ -29,6 +36,8 @@ fn time_existing_folder_comparisons() {
             let mut listing = DestinationFiles::default();
             let (mut files, mut changes) = (0, 0);
             BODY_COMPARISONS.set(0);
+            crate::catalog::DESTINATION_READS.set(0);
+            crate::content_cache::SOURCE_READS.set(0);
             let start = Instant::now();
             visit_custom_files(
                 target,
@@ -43,7 +52,7 @@ fn time_existing_folder_comparisons() {
                             src,
                             meta,
                             dest,
-                            ContentCheck::AmbiguousTimestamps,
+                            ContentCheck::AmbiguousTimestamps.managed(catalog.as_ref(), false),
                             true,
                         ));
                         if round == 0 && files % 250 == 0 {
@@ -54,6 +63,14 @@ fn time_existing_folder_comparisons() {
                 },
             )
             .unwrap();
+            if let Some(catalog) = &catalog {
+                catalog.commit().unwrap();
+            }
+            eprintln!(
+                "source_hash_reads={} destination_hash_reads={}",
+                crate::content_cache::SOURCE_READS.get(),
+                crate::catalog::DESTINATION_READS.get()
+            );
             eprintln!("{} round={round} files={files} differences={changes} content_comparisons={} time={:?}",
                 target.name, BODY_COMPARISONS.get(), start.elapsed());
         }

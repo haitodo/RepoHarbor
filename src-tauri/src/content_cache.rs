@@ -1,5 +1,5 @@
 //! Reuse a byte comparison only while Windows grants read caching on both files.
-//! All proofs are process-local. No timestamp, digest or on-disk record grants a hit.
+//! Source reads can also be reused under a live lease, independently of the destination.
 use indexmap::IndexMap;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -20,6 +20,46 @@ use windows_sys::Win32::System::IO::*;
 const MAX_PAIRS: usize = 4096;
 type Entries = IndexMap<(PathBuf, PathBuf), (Lease, Lease)>;
 static ENTRIES: LazyLock<Mutex<Entries>> = LazyLock::new(Mutex::default);
+type SourceEntries = IndexMap<PathBuf, (Lease, crate::catalog::Hash)>;
+static SOURCES: LazyLock<Mutex<SourceEntries>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn source_hash(
+    path: &Path,
+    file: &File,
+    strict: bool,
+) -> io::Result<crate::catalog::Hash> {
+    let cached = {
+        let mut sources = SOURCES.lock().unwrap();
+        sources.swap_remove(path)
+    };
+    if !strict {
+        if let Some((lease, hash)) = cached {
+            if lease.matches(file) && lease.intact() {
+                remember_source(path, lease, hash);
+                return Ok(hash);
+            }
+        }
+    }
+    let lease = (!strict).then(|| Lease::acquire(file)).flatten();
+    #[cfg(test)]
+    SOURCE_READS.set(SOURCE_READS.get() + 1);
+    let hash = crate::catalog::hash_file(file)?;
+    if let Some(lease) = lease.filter(Lease::intact) {
+        remember_source(path, lease, hash);
+    }
+    Ok(hash)
+}
+
+fn remember_source(path: &Path, lease: Lease, hash: crate::catalog::Hash) {
+    let mut sources = SOURCES.lock().unwrap();
+    if sources.len() >= MAX_PAIRS {
+        sources.drain(..MAX_PAIRS / 8);
+    }
+    sources.insert(path.to_owned(), (lease, hash));
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 pub(crate) fn equal(src: &Path, dst: &Path, source: &File, saved: &File) -> io::Result<bool> {
     let key = (src.to_owned(), dst.to_owned());
@@ -166,11 +206,11 @@ impl Lease {
         if !self.intact() || !volume_path(reader).is_some_and(|p| self.volume_path == p) {
             return false;
         }
-        let Some(current) = file_id(reader) else {
+        let Some(current) = file_identity(reader) else {
             return false;
         };
         let file = self.file.lock().unwrap();
-        file.as_ref().and_then(file_id) == Some(current)
+        file.as_ref().and_then(file_identity) == Some(current)
     }
 }
 
@@ -217,14 +257,14 @@ fn supported_volume(file: &File) -> bool {
 // The name can be rebound by replacing an ancestor directory. Compare live file IDs
 // on open handles, not an ID saved before a rename (FAT-family IDs can change).
 // Use a volume GUID path as well, since different volumes can have the same serial.
-fn file_id(file: &File) -> Option<u64> {
+pub(crate) fn file_identity(file: &File) -> Option<(u64, u64)> {
     let h = file.as_raw_handle();
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
         return None;
     }
     let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    (id != 0 && info.nNumberOfLinks != 0).then_some(id)
+    (id != 0 && info.nNumberOfLinks != 0).then_some((u64::from(info.dwVolumeSerialNumber), id))
 }
 
 fn volume_path(file: &File) -> Option<Vec<u16>> {

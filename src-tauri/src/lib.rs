@@ -1,4 +1,5 @@
 pub mod backup;
+mod catalog;
 pub mod commands;
 pub mod config;
 #[cfg(windows)]

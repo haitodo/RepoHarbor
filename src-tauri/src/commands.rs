@@ -1,10 +1,10 @@
 use crate::backup::{
-    backup_custom_target, check_custom_target_needs_backup, perform_backup_single_with_progress,
+    backup_custom_target, custom_target_needs_backup, perform_backup_single_with_progress,
     repo_sync_needed, resolve_custom_target_dest_root, resolved_path, BackupOptions,
 };
 use crate::config;
 use crate::github::fetch_github_repositories;
-use crate::matcher::{match_with_excludes, output_paths};
+use crate::matcher::{match_with_catalog, output_paths};
 use crate::models::{
     AppConfig, BackupChoice, BackupProgressPayload, BackupResult, CustomBackupTarget, FileInfo,
     GitHubRepo, LocalRepo, MatchedRepo, RepositoryList,
@@ -267,13 +267,18 @@ pub async fn match_repository_list(
         let excludes = custom_excludes
             .as_deref()
             .unwrap_or(&config.custom_exclude_patterns);
-        let mut repos = match_with_excludes(
+        let inspect = check_local_files.unwrap_or(true);
+        let catalog = inspect
+            .then(|| crate::catalog::Catalog::for_status(Path::new(backup_dest.trim())))
+            .flatten();
+        let mut repos = match_with_catalog(
             &github_repos,
             &local_repos,
             &backup_state,
             Some(&backup_dest),
             excludes,
-            check_local_files.unwrap_or(true),
+            inspect,
+            catalog.as_ref(),
         );
         for repo in &mut repos {
             apply_repo_policy(&config, repo);
@@ -283,7 +288,8 @@ pub async fn match_repository_list(
                     Path::new(&backup_dest),
                     backup_state.get(&repo.id),
                     excludes,
-                    check_local_files.unwrap_or(true),
+                    inspect,
+                    catalog.as_ref(),
                 );
                 repo.set_needs_backup(needed);
             }
@@ -348,6 +354,19 @@ pub async fn backup_targets(
 ) -> Result<Vec<BackupResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = backup_lock()?;
+        let config = config::load_config(&app_handle)?;
+        for target in &mut targets {
+            if let Some(saved) = config
+                .custom_targets
+                .iter()
+                .find(|saved| saved.id == target.id)
+            {
+                target.clone_from(saved);
+            } else {
+                target.sync_deletions = false;
+                target.sync_scope = None;
+            }
+        }
         let needs_global = !repos.is_empty()
             || targets.iter().any(|t| {
                 t.custom_destination
@@ -356,12 +375,12 @@ pub async fn backup_targets(
                     .trim()
                     .is_empty()
             });
-        if needs_global && !Path::new(&backup_dest).is_dir() {
+        let global = (!backup_dest.trim().is_empty()).then(|| Path::new(backup_dest.trim()));
+        if needs_global && !global.is_some_and(Path::is_dir) {
             return Err(format!(
                 "共通バックアップ保存先にアクセスできません: {backup_dest}"
             ));
         }
-        let config = config::load_config(&app_handle)?;
         let confirm = |preview| confirm_sync(&app_handle, preview);
         let mut progress = BackupProgressPayload {
             total_repos: repos.len() + targets.len(),
@@ -369,9 +388,27 @@ pub async fn backup_targets(
         };
         let mut results = Vec::with_capacity(progress.total_repos);
         let mut cleaned = HashSet::new();
-        let global = (!backup_dest.trim().is_empty()).then(|| Path::new(backup_dest.trim()));
+        let common = if needs_global {
+            Some(global.unwrap().canonicalize().map_err(|e| e.to_string())?)
+        } else {
+            global.and_then(|p| p.canonicalize().ok()).filter(|root| {
+                targets.iter().any(|target| {
+                    resolve_custom_target_dest_root(target, &backup_dest)
+                        .and_then(|p| resolved_path(&p).ok())
+                        .is_some_and(|p| p.starts_with(root))
+                })
+            })
+        };
+        let _destination = common
+            .as_deref()
+            .map(lock_repository_destination)
+            .transpose()?;
+        let catalog = common
+            .as_deref()
+            .map(crate::catalog::Catalog::open)
+            .transpose()
+            .map_err(|e| e.to_string())?;
         if !repos.is_empty() {
-            let _destination = lock_repository_destination(Path::new(&backup_dest))?;
             let mut state = load_backup_state(&app_handle, &backup_dest)?;
             let mut available = available_backups(&state, &config::load_local_cache(&app_handle));
             available.retain(|c| {
@@ -451,6 +488,7 @@ pub async fn backup_targets(
                                 &updated,
                                 &backup_dest,
                                 BackupOptions {
+                                    catalog: catalog.as_ref(),
                                     excludes,
                                     journal: crate::journal::active(),
                                     compare_contents: config.compare_file_contents,
@@ -477,6 +515,13 @@ pub async fn backup_targets(
                 };
                 if res.success && !res.skipped {
                     save_backup_state(&app_handle, &backup_dest, &state)?;
+                }
+                if let Some(c) = &catalog {
+                    if res.success {
+                        c.commit()?;
+                    } else {
+                        let _ = c.commit();
+                    }
                 }
                 retention::after_success(
                     &config.retired_retention,
@@ -520,16 +565,6 @@ pub async fn backup_targets(
             }
         }
         for target in &mut targets {
-            if let Some(saved) = config
-                .custom_targets
-                .iter()
-                .find(|saved| saved.id == target.id)
-            {
-                target.clone_from(saved);
-            } else {
-                target.sync_deletions = false;
-                target.sync_scope = None;
-            }
             progress.current_index += 1;
             progress.current_repo.clone_from(&target.name);
             progress.current_id.clone_from(&target.id);
@@ -567,6 +602,7 @@ pub async fn backup_targets(
                     target,
                     &backup_dest,
                     BackupOptions {
+                        catalog: catalog.as_ref(),
                         excludes: &config.custom_exclude_patterns,
                         journal: crate::journal::active(),
                         compare_contents: config.compare_file_contents,
@@ -590,6 +626,13 @@ pub async fn backup_targets(
             if !res.success && !res.cancelled {
                 target.needs_backup = true;
                 target.last_status = Some("Failed".into());
+            }
+            if let Some(c) = &catalog {
+                if res.success {
+                    c.commit()?;
+                } else {
+                    let _ = c.commit();
+                }
             }
             res.updated_target = config::save_target_result(&app_handle, target)?;
             let base = target
@@ -868,6 +911,7 @@ pub async fn check_custom_targets_status(
     tauri::async_runtime::spawn_blocking(move || {
         let mut config = config::load_config(&app_handle)?;
         let global_excludes = &config.custom_exclude_patterns;
+        let catalog = crate::catalog::Catalog::for_status(Path::new(backup_dest.trim()));
 
         for target in config.custom_targets.iter_mut().filter(|t| t.enabled) {
             target.backup_path = resolve_custom_target_dest_root(target, &backup_dest)
@@ -880,8 +924,13 @@ pub async fn check_custom_targets_status(
                 })
                 .filter(|path| path.exists())
                 .map(|path| path.to_string_lossy().into_owned());
-            target.needs_backup =
-                check_custom_target_needs_backup(target, &backup_dest, global_excludes);
+            target.needs_backup = custom_target_needs_backup(
+                target,
+                &backup_dest,
+                global_excludes,
+                crate::journal::active(),
+                catalog.as_ref(),
+            );
         }
         Ok(config.custom_targets)
     })

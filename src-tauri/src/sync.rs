@@ -50,7 +50,9 @@ impl Entry {
         saved: Option<&Entry>,
         source: &Path,
         destination: &Path,
-        strict: bool,
+        matching_timestamps: bool,
+        bypass_cache: bool,
+        catalog: Option<&crate::catalog::Catalog>,
     ) -> bool {
         match (self, saved) {
             (Self::Directory, Some(Self::Directory)) => false,
@@ -66,13 +68,19 @@ impl Entry {
                     ..
                 }),
             ) => {
-                let check = if strict || *git_dirty {
+                let check = if matching_timestamps || bypass_cache || *git_dirty {
                     ContentCheck::MatchingTimestamps
                 } else {
                     ContentCheck::AmbiguousTimestamps
                 };
                 size != saved_size
-                    || timestamps_need_copy(source, *modified, destination, *saved_time, check)
+                    || timestamps_need_copy(
+                        source,
+                        *modified,
+                        destination,
+                        *saved_time,
+                        check.managed(catalog, bypass_cache),
+                    )
             }
             _ => true,
         }
@@ -163,7 +171,12 @@ fn path_key(path: &Path) -> PathBuf {
     }
 }
 
-pub fn has_changes(tree: &Tree, source: &Path, destination: &Path) -> Result<bool, String> {
+pub fn has_changes(
+    tree: &Tree,
+    source: &Path,
+    destination: &Path,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> Result<bool, String> {
     if !check_directory(destination)? {
         return Ok(true);
     }
@@ -177,6 +190,8 @@ pub fn has_changes(tree: &Tree, source: &Path, destination: &Path) -> Result<boo
                         &source.join(path),
                         &destination.join(path),
                         false,
+                        false,
+                        catalog,
                     )
             }
             _ => true,
@@ -232,12 +247,14 @@ pub fn retirement_folder(destination: &Path) -> Result<tempfile::TempDir, String
 }
 
 pub struct FolderSync<'a> {
+    pub catalog: Option<&'a crate::catalog::Catalog>,
     pub name: &'a str,
     pub source: &'a Path,
     pub destination: &'a Path,
     pub previous_scope: Option<&'a str>,
     pub revision: Option<&'a str>,
     pub compare_contents: bool,
+    pub verify_matching: bool,
     pub journal: Option<&'a crate::journal::Pair>,
     pub confirm: &'a ConfirmSync<'a>,
 }
@@ -358,6 +375,7 @@ impl FolderSync<'_> {
         if existed
             && !needs_confirmation
             && !self.compare_contents
+            && !self.verify_matching
             && journal.is_none_or(|p| p.tracked_sides_unchanged())
         {
             if let Some(count) = unchanged_file_count(&original, &disk) {
@@ -445,8 +463,11 @@ impl FolderSync<'_> {
                     &source,
                     &destination,
                     self.compare_contents
+                        || self.verify_matching
                         || needs_confirmation
                         || journal.is_some_and(|p| p.verify(path)),
+                    self.compare_contents,
+                    self.catalog,
                 );
             if needs_copy {
                 if staging.is_none() {
@@ -519,10 +540,36 @@ impl FolderSync<'_> {
         {
             return Err("確認後にコピー元または保存先が変わりました。再実行してください。".into());
         }
+        if let Some(catalog) = self.catalog {
+            if existed {
+                for path in &retired {
+                    catalog
+                        .before_write(&destination.join(path), true)
+                        .map_err(|e| e.to_string())?;
+                }
+                for copy in copies.iter().filter(|copy| !is_replacement(copy.path)) {
+                    catalog
+                        .before_write(&copy.destination, false)
+                        .map_err(|e| e.to_string())?;
+                }
+            } else {
+                catalog
+                    .before_write(destination, true)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let record_copies = || {
+            if let Some(catalog) = self.catalog {
+                for copy in &copies {
+                    let _ = catalog.copied(&copy.source, &copy.destination);
+                }
+            }
+        };
         if !existed {
             if let Some(ready) = &staging {
                 fs::rename(ready.path().join("tree"), self.destination)
                     .map_err(|e| format!("{}: {e}", self.destination.display()))?;
+                record_copies();
                 stats.copied = copies.len();
                 report(&stats);
                 return Ok(SyncOutcome {
@@ -598,6 +645,7 @@ impl FolderSync<'_> {
                 None => error,
             });
         }
+        record_copies();
         stats.copied = copies.len();
         report(&stats);
         Ok(SyncOutcome {

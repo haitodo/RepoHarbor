@@ -38,14 +38,42 @@ pub(crate) struct CopyStats {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ContentCheck {
+pub(crate) enum ContentCheck<'a> {
     MetadataOnly,
     AmbiguousTimestamps,
     MatchingTimestamps,
+    Managed {
+        catalog: &'a crate::catalog::Catalog,
+        matching_timestamps: bool,
+        bypass_cache: bool,
+    },
+}
+
+impl<'a> ContentCheck<'a> {
+    pub(crate) fn managed(
+        self,
+        catalog: Option<&'a crate::catalog::Catalog>,
+        bypass_cache: bool,
+    ) -> Self {
+        match (self, catalog) {
+            (Self::AmbiguousTimestamps, Some(catalog)) => Self::Managed {
+                catalog,
+                matching_timestamps: false,
+                bypass_cache,
+            },
+            (Self::MatchingTimestamps, Some(catalog)) => Self::Managed {
+                catalog,
+                matching_timestamps: true,
+                bypass_cache,
+            },
+            _ => self,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BackupOptions<'a> {
+    pub catalog: Option<&'a crate::catalog::Catalog>,
     pub journal: Option<&'a crate::journal::Cache>,
     pub excludes: &'a [String],
     pub compare_contents: bool,
@@ -412,8 +440,10 @@ where
                     previous_scope,
                     confirm,
                     revision: repo.sync_revision.as_deref(),
-                    compare_contents: verify_existing || !unchanged,
+                    compare_contents: options.compare_contents,
+                    verify_matching: verify_existing || !unchanged,
                     journal: journal.as_ref(),
+                    catalog: options.catalog,
                 };
                 folder
                     .run(
@@ -447,9 +477,9 @@ where
                     local_path,
                     &repos_dir,
                     &compiled_patterns,
-                    verify_existing,
-                    verify_dirty,
+                    (options.compare_contents, verify_existing, verify_dirty),
                     journal.as_ref(),
+                    options.catalog,
                     report_source,
                 )
             };
@@ -634,9 +664,9 @@ fn copy_local_source_files(
     src_dir: &Path,
     dest_dir: &Path,
     exclude_patterns: &[Pattern],
-    verify_existing: bool,
-    verify_dirty: bool,
+    (compare_contents, verify_existing, verify_dirty): (bool, bool, bool),
     journal: Option<&crate::journal::Pair>,
+    catalog: Option<&crate::catalog::Catalog>,
     report_progress: impl Fn(&CopyStats),
 ) -> Result<CopyStats, String> {
     let mut stats = CopyStats::default();
@@ -657,9 +687,9 @@ fn copy_local_source_files(
             } else {
                 ContentCheck::AmbiguousTimestamps
             };
-            if file_needs_copy(src, meta, dest, check) {
-                let bytes =
-                    copy_file_safely(src, dest).map_err(|e| format!("{}: {e}", src.display()))?;
+            if file_needs_copy(src, meta, dest, check.managed(catalog, compare_contents)) {
+                let bytes = copy_with_catalog(src, dest, catalog)
+                    .map_err(|e| format!("{}: {e}", src.display()))?;
                 stats.copied += 1;
                 stats.bytes += bytes;
             } else {
@@ -772,6 +802,7 @@ pub(crate) fn repo_sync_needed(
     previous: Option<&BackupStateEntry>,
     exclusions: &[String],
     inspect_files: bool,
+    catalog: Option<&crate::catalog::Catalog>,
 ) -> bool {
     let Some((worktree, mirror)) = output_paths(repo, destination, previous) else {
         return true;
@@ -802,14 +833,14 @@ pub(crate) fn repo_sync_needed(
         .collect::<Result<Vec<_>, _>>();
     patterns.map_or(true, |patterns| {
         if repo.local_git_status.as_deref() == Some("Clean") {
-            if let Some(needed) =
-                git_journal_needs_backup(source, &worktree, exclusions, &patterns, true, true)
-            {
+            if let Some(needed) = git_journal_needs_backup(
+                source, &worktree, exclusions, &patterns, true, true, catalog,
+            ) {
                 return needed;
             }
         }
         local_tree(source, &worktree, &patterns, false)
-            .and_then(|tree| sync::has_changes(&tree, source, &worktree))
+            .and_then(|tree| sync::has_changes(&tree, source, &worktree, catalog))
             .unwrap_or(true)
     })
 }
@@ -819,6 +850,7 @@ pub(crate) fn check_local_source_needs_backup(
     dest: &Path,
     excludes: &[String],
     journal_mirror: Option<bool>,
+    catalog: Option<&crate::catalog::Catalog>,
 ) -> bool {
     let Ok(patterns) = excludes
         .iter()
@@ -830,9 +862,9 @@ pub(crate) fn check_local_source_needs_backup(
     if check_separate_directories(src, dest).is_err() {
         return true;
     }
-    if let Some(needed) = journal_mirror
-        .and_then(|mirror| git_journal_needs_backup(src, dest, excludes, &patterns, mirror, false))
-    {
+    if let Some(needed) = journal_mirror.and_then(|mirror| {
+        git_journal_needs_backup(src, dest, excludes, &patterns, mirror, false, catalog)
+    }) {
         return needed;
     }
     visit_local_source_files(src, dest, &patterns, false, true, |src, meta, dest, _| {
@@ -848,6 +880,7 @@ fn git_journal_needs_backup(
     patterns: &[Pattern],
     mirror: bool,
     check_extras: bool,
+    catalog: Option<&crate::catalog::Catalog>,
 ) -> Option<bool> {
     let pair = git_journal(
         crate::journal::active()?,
@@ -858,7 +891,7 @@ fn git_journal_needs_backup(
         mirror,
     )?;
     pair.previously_verified().then(|| {
-        journal_matching_files(src, dest, &pair, check_extras, || {
+        journal_matching_files(src, dest, &pair, check_extras, catalog, || {
             local_tree(src, dest, patterns, false)
         })
         .is_none()
@@ -1059,8 +1092,14 @@ pub(crate) fn timestamps_need_copy(
     let dest_nanos = FileTime::from_system_time(d).nanoseconds();
     if s == d {
         // Git の変更情報、引き継ぎ、秒単位の時刻では、メタデータの一致だけに頼らない。
-        return (matches!(check, ContentCheck::MatchingTimestamps)
-            || dest_nanos == 0 && matches!(check, ContentCheck::AmbiguousTimestamps))
+        return (matches!(
+            check,
+            ContentCheck::MatchingTimestamps
+                | ContentCheck::Managed {
+                    matching_timestamps: true,
+                    ..
+                }
+        ) || dest_nanos == 0 && !matches!(check, ContentCheck::MetadataOnly))
             && !contents_match(src, dest, check).unwrap_or(false);
     }
     let difference = s.duration_since(d).unwrap_or_else(|e| e.duration());
@@ -1083,6 +1122,25 @@ pub(crate) fn timestamps_need_copy(
 }
 
 fn contents_match(src: &Path, dest: &Path, check: ContentCheck) -> io::Result<bool> {
+    if let ContentCheck::Managed {
+        catalog,
+        matching_timestamps,
+        bypass_cache,
+    } = check
+    {
+        if let Some(equal) = catalog.equal(src, dest, bypass_cache)? {
+            return Ok(equal);
+        }
+        return contents_match(
+            src,
+            dest,
+            if matching_timestamps || bypass_cache {
+                ContentCheck::MatchingTimestamps
+            } else {
+                ContentCheck::AmbiguousTimestamps
+            },
+        );
+    }
     let source_file = fs::File::open(src)?;
     let saved_file = fs::File::open(dest)?;
     #[cfg(windows)]
@@ -1092,6 +1150,21 @@ fn contents_match(src: &Path, dest: &Path, check: ContentCheck) -> io::Result<bo
     #[cfg(not(windows))]
     let _ = check;
     compare_open_files(&source_file, &saved_file)
+}
+
+fn copy_with_catalog(
+    src: &Path,
+    dest: &Path,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> io::Result<u64> {
+    if let Some(c) = catalog {
+        c.before_write(dest, false)?;
+    }
+    let bytes = copy_file_safely(src, dest)?;
+    if let Some(c) = catalog {
+        let _ = c.copied(src, dest);
+    }
+    Ok(bytes)
 }
 
 #[cfg(all(test, windows))]
@@ -1680,6 +1753,7 @@ fn journal_matching_files(
     dest: &Path,
     pair: &crate::journal::Pair,
     mirror: bool,
+    catalog: Option<&crate::catalog::Catalog>,
     read_source: impl FnOnce() -> Result<Tree, String>,
 ) -> Option<usize> {
     if !dest.is_dir() {
@@ -1706,6 +1780,8 @@ fn journal_matching_files(
             &src.join(path),
             &dest.join(path),
             pair.verify(path),
+            false,
+            catalog,
         ) {
             return None;
         }
@@ -1769,7 +1845,9 @@ where
             confirm,
             revision: None,
             compare_contents: options.compare_contents,
+            verify_matching: options.compare_contents,
             journal: journal.as_ref(),
+            catalog: options.catalog,
         };
         folder
             .run(
@@ -1806,7 +1884,7 @@ where
                 target.sync_scope = Some(sync.scope);
             })
     } else if let Some(count) = journal.as_ref().and_then(|p| {
-        let count = journal_matching_files(source, &dest_root, p, false, || {
+        let count = journal_matching_files(source, &dest_root, p, false, options.catalog, || {
             custom_tree(target, &dest_root, options.excludes)
         })?;
         p.confirm(count);
@@ -1848,8 +1926,14 @@ where
                 } else {
                     check
                 };
-                if listing.needs_copy(src, meta, dest, check, target.is_directory) {
-                    let bytes = copy_file_safely(src, dest)
+                if listing.needs_copy(
+                    src,
+                    meta,
+                    dest,
+                    check.managed(options.catalog, options.compare_contents),
+                    target.is_directory,
+                ) {
+                    let bytes = copy_with_catalog(src, dest, options.catalog)
                         .map_err(|e| format!("{}: {e}", src.display()))?;
                     result.source_files_copied += 1;
                     result.bytes_transferred += bytes;
@@ -1940,19 +2024,22 @@ pub fn check_custom_target_needs_backup(
     backup_dest: &str,
     global_excludes: &[String],
 ) -> bool {
+    let catalog = crate::catalog::Catalog::for_status(Path::new(backup_dest.trim()));
     custom_target_needs_backup(
         target,
         backup_dest,
         global_excludes,
         crate::journal::active(),
+        catalog.as_ref(),
     )
 }
 
-fn custom_target_needs_backup(
+pub(crate) fn custom_target_needs_backup(
     target: &CustomBackupTarget,
     backup_dest: &str,
     global_excludes: &[String],
     cache: Option<&crate::journal::Cache>,
+    catalog: Option<&crate::catalog::Catalog>,
 ) -> bool {
     let Some(dest) = resolve_custom_target_dest_root(target, backup_dest) else {
         return true;
@@ -1967,6 +2054,7 @@ fn custom_target_needs_backup(
             excludes: global_excludes,
             journal: cache,
             compare_contents: false,
+            catalog: None,
         },
     ) {
         if pair.previously_verified() {
@@ -1977,9 +2065,14 @@ fn custom_target_needs_backup(
             {
                 return true;
             }
-            return journal_matching_files(source, &dest, &pair, target.sync_deletions, || {
-                custom_tree(target, &dest, global_excludes)
-            })
+            return journal_matching_files(
+                source,
+                &dest,
+                &pair,
+                target.sync_deletions,
+                catalog,
+                || custom_tree(target, &dest, global_excludes),
+            )
             .is_none();
         }
     }
@@ -1988,7 +2081,7 @@ fn custom_target_needs_backup(
         return sync::folder_scope(source, &dest, None).map_or(true, |scope| {
             target.sync_scope.as_deref() != Some(scope.as_str())
                 || custom_tree(target, &dest, global_excludes)
-                    .and_then(|tree| sync::has_changes(&tree, source, &dest))
+                    .and_then(|tree| sync::has_changes(&tree, source, &dest, catalog))
                     .unwrap_or(true)
         });
     }
@@ -2016,6 +2109,7 @@ mod tests {
     use std::io::Write;
     #[cfg(windows)]
     mod content_cache;
+    mod managed;
     #[cfg(windows)]
     mod ntfs;
     mod timing;
@@ -2366,6 +2460,7 @@ mod tests {
                     excludes: &[],
                     compare_contents,
                     journal: None,
+                    catalog: None,
                 },
                 &|_| Ok(()),
                 |_, n, _, _, _| checked = n,
@@ -2624,8 +2719,10 @@ mod tests {
             previous_scope: Some(&scope),
             revision: None,
             compare_contents: false,
+            verify_matching: false,
             journal: None,
             confirm: &|_| panic!("scope already confirmed"),
+            catalog: None,
         }
         .run(
             || {
@@ -3053,6 +3150,7 @@ mod tests {
             state.get(&repo.id),
             &[],
             true,
+            None,
         ));
 
         let recovery = fs::read_dir(sync::retirement_parent(&mirror).unwrap())
