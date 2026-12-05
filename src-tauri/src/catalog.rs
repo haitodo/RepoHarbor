@@ -118,7 +118,8 @@ struct Record {
 
 pub(crate) struct Catalog {
     ledger: Option<crate::ledger::Ledger>,
-    status_lock: Option<(crate::state::DestinationReadGuard, Option<File>)>,
+    // Release the SQLite connection and the file lock before waking a waiting writer.
+    status_lock: Option<(Option<File>, crate::state::DestinationReadGuard)>,
     root: PathBuf,
     path: PathBuf,
     records: RefCell<BTreeMap<String, Record>>,
@@ -157,7 +158,7 @@ impl Catalog {
         if lock.is_some() {
             catalog.ledger = crate::ledger::Ledger::open(root, true)?;
         }
-        catalog.status_lock = Some((read, lock));
+        catalog.status_lock = Some((lock, read));
         Ok(Some(catalog))
     }
 
@@ -278,7 +279,8 @@ impl Catalog {
     }
 
     pub fn equal(&self, src: &Path, dest: &Path, strict: bool) -> io::Result<Option<bool>> {
-        if strict && self.ledger.is_some() {
+        check_status(Some(self))?;
+        if strict && (self.ledger.is_some() || self.status_lock.is_some()) {
             return Ok(None); // caller compares both open files directly
         }
         let Some(key) = self.key(dest) else {
@@ -300,16 +302,16 @@ impl Catalog {
             None => {
                 #[cfg(test)]
                 DESTINATION_READS.set(DESTINATION_READS.get() + 1);
-                let hash = hash_file(&saved)?;
+                let hash = hash_file(&saved, Some(self))?;
                 self.remember(key, Record { stamp, hash });
                 hash
             }
         };
         let source = File::open(src)?;
         #[cfg(windows)]
-        let actual = crate::content_cache::source_hash(src, &source, strict)?;
+        let actual = crate::content_cache::source_hash(src, &source, strict, Some(self))?;
         #[cfg(not(windows))]
-        let actual = hash_file(&source)?;
+        let actual = hash_file(&source, Some(self))?;
         Ok(Some(actual == hash))
     }
 
@@ -428,7 +430,7 @@ impl Catalog {
             key,
             Record {
                 stamp,
-                hash: hash_file(&file)?,
+                hash: hash_file(&file, None)?,
             },
         );
         Ok(())
@@ -457,10 +459,24 @@ impl Catalog {
     }
 }
 
-pub(crate) fn hash_file(mut file: &File) -> io::Result<Hash> {
+pub(crate) fn check_status(catalog: Option<&Catalog>) -> io::Result<()> {
+    if catalog
+        .and_then(|catalog| catalog.status_lock.as_ref())
+        .is_some_and(|(_, read)| read.should_yield())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "バックアップを開始するため保存先の状態確認を中断しました。",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn hash_file(mut file: &File, catalog: Option<&Catalog>) -> io::Result<Hash> {
     let mut buffer = vec![0; 256 * 1024];
     let mut hash = Sha256::new();
     loop {
+        check_status(catalog)?;
         let n = file.read(&mut buffer)?;
         if n == 0 {
             return Ok(hash.finalize().into());

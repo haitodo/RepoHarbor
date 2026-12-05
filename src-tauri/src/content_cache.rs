@@ -27,6 +27,7 @@ pub(crate) fn source_hash(
     path: &Path,
     file: &File,
     strict: bool,
+    catalog: Option<&crate::catalog::Catalog>,
 ) -> io::Result<crate::catalog::Hash> {
     let cached = {
         let mut sources = SOURCES.lock().unwrap();
@@ -43,7 +44,7 @@ pub(crate) fn source_hash(
     let lease = (!strict).then(|| Lease::acquire(file)).flatten();
     #[cfg(test)]
     SOURCE_READS.set(SOURCE_READS.get() + 1);
-    let hash = crate::catalog::hash_file(file)?;
+    let hash = crate::catalog::hash_file(file, catalog)?;
     if let Some(lease) = lease.filter(Lease::intact) {
         remember_source(path, lease, hash);
     }
@@ -61,7 +62,13 @@ fn remember_source(path: &Path, lease: Lease, hash: crate::catalog::Hash) {
 #[cfg(test)]
 thread_local! { pub(crate) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-pub(crate) fn equal(src: &Path, dst: &Path, source: &File, saved: &File) -> io::Result<bool> {
+pub(crate) fn equal(
+    src: &Path,
+    dst: &Path,
+    source: &File,
+    saved: &File,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> io::Result<bool> {
     let key = (src.to_owned(), dst.to_owned());
     let cached = ENTRIES.lock().unwrap().swap_remove(&key);
     if let Some((a, b)) = cached {
@@ -73,7 +80,7 @@ pub(crate) fn equal(src: &Path, dst: &Path, source: &File, saved: &File) -> io::
 
     // ReOpenFile binds each request to the exact object being read, even across renames.
     let leases = Lease::acquire(source).and_then(|a| Some((a, Lease::acquire(saved)?)));
-    let matched = crate::backup::compare_open_files(source, saved)?;
+    let matched = crate::backup::compare_open_files(source, saved, catalog)?;
     if matched {
         if let Some((a, b)) = leases {
             if a.intact() && b.intact() {

@@ -276,6 +276,7 @@ impl Payload<'_> {
         path: &Path,
         wanted: &Entry,
         saved: Option<&Entry>,
+        catalog: Option<&Catalog>,
     ) -> Result<bool, String> {
         wanted
             .needs_copy(
@@ -284,26 +285,27 @@ impl Payload<'_> {
                 &self.destination.join(path),
                 true,
                 true,
-                None,
+                catalog,
             )
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub(crate) fn needs_backup(
         &self,
-        ledger: Option<&Ledger>,
+        catalog: &Catalog,
         strict: bool,
         force_verify: bool,
         observe: impl Fn() -> Result<Observation, String>,
     ) -> bool {
         let inspect = || -> Result<bool, String> {
             let plan = self.plan(
-                ledger,
+                catalog.ledger(),
                 strict,
                 force_verify,
                 observe,
                 &mut CopyMetrics::default(),
             )?;
+            crate::catalog::check_status(Some(catalog)).map_err(|e| e.to_string())?;
             if plan.unchanged() {
                 return Ok(false);
             }
@@ -311,7 +313,7 @@ impl Payload<'_> {
                 return Ok(true);
             }
             let disk = if self.mirror {
-                let disk = sync::destination_tree(self.destination)?;
+                let disk = sync::destination_tree_for_status(self.destination, Some(catalog))?;
                 if disk.keys().ne(plan.observed.tree.keys()) {
                     return Ok(true);
                 }
@@ -320,6 +322,7 @@ impl Payload<'_> {
                 None
             };
             for (path, wanted) in plan.observed.tree.iter() {
+                crate::catalog::check_status(Some(catalog)).map_err(|e| e.to_string())?;
                 match plan.decisions.get(path) {
                     Some(true) => return Ok(true),
                     Some(false) => continue,
@@ -335,7 +338,7 @@ impl Payload<'_> {
                     }
                     physical.0.as_ref()
                 };
-                if self.file_differs(path, wanted, saved)? {
+                if self.file_differs(path, wanted, saved, Some(catalog))? {
                     return Ok(true);
                 }
             }
@@ -356,6 +359,7 @@ impl Payload<'_> {
         validate_write: impl FnOnce() -> Result<(), String>,
         mut report: impl FnMut(&str, &CopyStats),
     ) -> Result<SyncOutcome, String> {
+        report("保存元を確認中...", &CopyStats::default());
         let start = std::time::Instant::now();
         let discovery_before = metrics.discovery;
         let plan = self.plan(Some(ledger), strict, force_verify, &observe, metrics)?;
@@ -483,8 +487,14 @@ impl Payload<'_> {
                 }
             }
         }
+        report(sync::COMPARING, &stats);
+        let mut next_report = 50;
         let needs_retirement = timed(&mut metrics.comparison, || -> Result<bool, String> {
             for (relative, wanted) in plan.observed.tree.iter() {
+                if stats.checked == next_report {
+                    report(sync::COMPARING, &stats);
+                    next_report += 50;
+                }
                 let output = self.destination.join(relative);
                 let is_file = matches!(wanted, Entry::File { .. });
                 stats.checked += usize::from(is_file);
@@ -507,7 +517,7 @@ impl Payload<'_> {
                             return Ok(true);
                         }
                         if plan.decisions.get(relative) == Some(&true)
-                            || self.file_differs(relative, wanted, physical.as_ref())?
+                            || self.file_differs(relative, wanted, physical.as_ref(), None)?
                         {
                             jobs.push(
                                 CopyJob::new(self.input(relative)?, output, *size, *modified)
@@ -524,6 +534,7 @@ impl Payload<'_> {
         if needs_retirement {
             return Ok(None);
         }
+        report(sync::COMPARING, &stats);
         let changed = !plan.root_exists || !directories.is_empty() || !jobs.is_empty();
         if changed {
             timed(&mut metrics.ledger_write, || {

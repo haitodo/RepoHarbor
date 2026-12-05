@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use tauri::Manager;
 
 static STATE_IO: Mutex<()> = Mutex::new(());
@@ -23,6 +24,7 @@ pub(crate) fn backup_state_path(dest: &Path) -> PathBuf {
 struct DestinationLockState {
     readers: usize,
     writing: bool,
+    stop_reading: Arc<AtomicBool>,
 }
 
 static DESTINATION_LOCKS: LazyLock<(Mutex<HashMap<PathBuf, DestinationLockState>>, Condvar)> =
@@ -39,6 +41,13 @@ fn destination_key(dest: &Path) -> PathBuf {
 
 pub(crate) struct DestinationReadGuard {
     key: PathBuf,
+    stop_reading: Arc<AtomicBool>,
+}
+
+impl DestinationReadGuard {
+    pub(crate) fn should_yield(&self) -> bool {
+        self.stop_reading.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for DestinationReadGuard {
@@ -90,7 +99,10 @@ pub(crate) fn try_lock_destination_read(dest: &Path) -> Option<DestinationReadGu
         return None;
     }
     state.readers += 1;
-    Some(DestinationReadGuard { key })
+    Some(DestinationReadGuard {
+        key,
+        stop_reading: Arc::clone(&state.stop_reading),
+    })
 }
 
 /// Hold this lock open across binding changes, copying, and the final state write.
@@ -102,7 +114,9 @@ pub fn lock_repository_destination(dest: &Path) -> Result<DestinationLock, Strin
         if states.get(&key).is_some_and(|state| state.writing) {
             return Err("保存先のバックアップ用ロックを取得できません: すでに処理中です".into());
         }
-        states.entry(key.clone()).or_default().writing = true;
+        let state = states.entry(key.clone()).or_default();
+        state.writing = true;
+        state.stop_reading.store(true, Ordering::Relaxed);
         let guard = DestinationWriteGuard { key: key.clone() };
         while states.get(&key).is_some_and(|state| state.readers > 0) {
             states = cvar.wait(states).map_err(|e| e.to_string())?;

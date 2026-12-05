@@ -24,7 +24,7 @@ pub struct SyncPreview {
 pub type ConfirmSync<'a> = dyn Fn(SyncPreview) -> Result<(), String> + 'a;
 
 pub const CANCELLED: &str = "同期をキャンセルしました。";
-const COMPARING: &str = "差分検査中...";
+pub(crate) const COMPARING: &str = "差分検査中...";
 pub(crate) const RECHECKING: &str = "保存先を再確認中...";
 const PUBLISHING: &str = "差分ファイルを保存中...";
 
@@ -142,12 +142,20 @@ fn check_directory(path: &Path) -> Result<bool, String> {
 }
 
 pub fn destination_tree(destination: &Path) -> Result<Tree, String> {
-    inspect_destination(destination, None)
+    inspect_destination(destination, None, None)
+}
+
+pub(crate) fn destination_tree_for_status(
+    destination: &Path,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> Result<Tree, String> {
+    inspect_destination(destination, None, catalog)
 }
 
 fn inspect_destination(
     destination: &Path,
     selected: Option<&HashMap<PathBuf, (&PathBuf, &Entry)>>,
+    catalog: Option<&crate::catalog::Catalog>,
 ) -> Result<Tree, String> {
     let mut tree = Tree::new();
     if !check_directory(destination)? {
@@ -156,6 +164,7 @@ fn inspect_destination(
     let mut walker = WalkDir::new(destination).min_depth(1).into_iter();
     let mut replaced_directory: Option<PathBuf> = None;
     while let Some(entry) = walker.next() {
+        crate::catalog::check_status(catalog).map_err(|e| e.to_string())?;
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let relative = path.strip_prefix(destination).map_err(|e| e.to_string())?;
@@ -213,19 +222,20 @@ pub fn has_changes(
     if !check_directory(destination)? {
         return Ok(true);
     }
-    let disk = destination_tree(destination)?;
+    let disk = destination_tree_for_status(destination, catalog)?;
     Ok(tree.len() != disk.len()
         || tree.iter().any(|(path, entry)| {
-            entry
-                .needs_copy(
-                    disk.get(path),
-                    &source.join(path),
-                    &destination.join(path),
-                    strict,
-                    strict,
-                    catalog,
-                )
-                .unwrap_or(true)
+            crate::catalog::check_status(catalog).is_err()
+                || entry
+                    .needs_copy(
+                        disk.get(path),
+                        &source.join(path),
+                        &destination.join(path),
+                        strict,
+                        strict,
+                        catalog,
+                    )
+                    .unwrap_or(true)
         }))
 }
 
@@ -433,7 +443,7 @@ impl FolderSync<'_> {
                     .map(|(path, entry)| (destination_key(path), (path, entry)))
                     .collect()
             });
-        let read_disk = || inspect_destination(destination, selected.as_ref());
+        let read_disk = || inspect_destination(destination, selected.as_ref(), None);
         let (original, disk) = timed(&mut metrics.discovery, || {
             rayon::join(
                 || {

@@ -374,6 +374,32 @@ pub async fn backup_targets(
                     .trim()
                     .is_empty()
             });
+        let mut progress = BackupProgressPayload {
+            total_repos: repos.len() + targets.len(),
+            ..Default::default()
+        };
+        if let Some((name, id)) = repos
+            .first()
+            .map(|repo| (&repo.name, &repo.id))
+            .or_else(|| targets.first().map(|target| (&target.name, &target.id)))
+        {
+            progress.current_repo.clone_from(name);
+            progress.current_id.clone_from(id);
+        }
+        let report_preparation = |step: &str| {
+            if progress.total_repos == 0 {
+                return;
+            }
+            let _ = app_handle.emit(
+                "backup-progress",
+                BackupProgressPayload {
+                    current_index: 1,
+                    step: step.into(),
+                    ..progress.clone()
+                },
+            );
+        };
+        report_preparation("保存先を確認中...");
         let global = (!backup_dest.trim().is_empty()).then(|| Path::new(backup_dest.trim()));
         if needs_global && !global.is_some_and(Path::is_dir) {
             return Err(format!(
@@ -389,10 +415,6 @@ pub async fn backup_targets(
                 &config.custom_targets,
                 &backup_dest,
             )
-        };
-        let mut progress = BackupProgressPayload {
-            total_repos: repos.len() + targets.len(),
-            ..Default::default()
         };
         let mut results = Vec::with_capacity(progress.total_repos);
         let mut cleaned = HashSet::new();
@@ -420,11 +442,12 @@ pub async fn backup_targets(
             .as_deref()
             .map(lock_repository_destination)
             .transpose()?;
-        let catalog = common
-            .as_deref()
-            .map(crate::catalog::Catalog::open_with_ledger)
-            .transpose()
-            .map_err(|e| e.to_string())?;
+        let catalog = if let Some(root) = common.as_deref() {
+            report_preparation("バックアップ台帳を開いています...");
+            Some(crate::catalog::Catalog::open_with_ledger(root)?)
+        } else {
+            None
+        };
         if !repos.is_empty() {
             let mut state = load_backup_state(&app_handle, &backup_dest)?;
             let mut available = available_backups(&state, &config::load_local_cache(&app_handle));
@@ -871,6 +894,9 @@ pub async fn check_custom_targets_status(
         let catalog = catalog.ok().flatten();
 
         for target in config.custom_targets.iter_mut().filter(|t| t.enabled) {
+            if crate::catalog::check_status(catalog.as_ref()).is_err() {
+                break;
+            }
             let destination = resolve_custom_target_dest_root(target, &backup_dest);
             let common_unavailable = unavailable_root.as_ref().is_some_and(|root| {
                 destination
@@ -890,6 +916,9 @@ pub async fn check_custom_targets_status(
                         validate_sync: None,
                     },
                 );
+            if crate::catalog::check_status(catalog.as_ref()).is_err() {
+                break;
+            }
             target.backup_path = destination
                 .map(|dest| target.backup_item_path(dest))
                 .filter(|path| !target.needs_backup || path.exists())

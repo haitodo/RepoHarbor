@@ -268,6 +268,43 @@ fn git_repo_catalog_avoids_destination_reads_on_dirty_update_and_rechecks_on_str
 }
 
 #[test]
+fn status_comparison_yields_to_a_waiting_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    drop(crate::state::lock_repository_destination(root).unwrap());
+    let status = Catalog::status(root).unwrap().unwrap();
+    let path = root.join("sample");
+    fs::write(&path, b"data").unwrap();
+    let source = fs::File::open(&path).unwrap();
+    let saved = fs::File::open(&path).unwrap();
+
+    let backup_root = root.to_owned();
+    let backup = std::thread::spawn(move || {
+        let _lock = crate::state::lock_repository_destination(&backup_root).unwrap();
+        assert!(Catalog::status(&backup_root).is_err());
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::catalog::check_status(Some(&status)).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "backup did not request the lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(Catalog::status(root).is_err());
+    assert_eq!(
+        compare_open_files(&source, &saved, Some(&status))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    drop(status);
+    backup.join().unwrap();
+    let status = Catalog::status(root).unwrap().unwrap();
+    assert!(compare_open_files(&source, &saved, Some(&status)).unwrap());
+}
+
+#[test]
 fn status_catalog_locking_manifest_preservation_and_managed_file_guards() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("backup");

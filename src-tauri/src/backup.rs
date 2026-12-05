@@ -997,6 +997,9 @@ pub(crate) fn repo_files_need_backup(
     if repo.local_git_status.as_deref() == Some("Offline") {
         return false;
     }
+    if crate::catalog::check_status(catalog).is_err() {
+        return true;
+    }
     if !repo.sync_deletions && (!inspect_files || repo.local_path.is_none()) {
         return false;
     }
@@ -1022,7 +1025,7 @@ pub(crate) fn repo_files_need_backup(
                 true,
                 |payload| {
                     payload.needs_backup(
-                        catalog.ledger(),
+                        catalog,
                         options.compare_contents,
                         previous.is_none_or(|entry| entry.head != repo.head_sha),
                         || repo_observation(source, &worktree, exclusions, options.journal, dirty),
@@ -1104,6 +1107,9 @@ pub(crate) fn check_local_source_needs_backup(
         journal_mirror.is_none(),
         true,
         |src, meta, dest, dirty| {
+            if crate::catalog::check_status(catalog).is_err() {
+                return Ok(true);
+            }
             let check = if dirty || strict {
                 ContentCheck::MatchingTimestamps
             } else {
@@ -1429,46 +1435,46 @@ pub(crate) fn compare_timestamps(
 }
 
 fn contents_match(src: &Path, dest: &Path, check: ContentCheck) -> io::Result<bool> {
-    if let ContentCheck::Managed {
-        catalog,
-        matching_timestamps,
-        bypass_cache,
-    } = check
-    {
-        if let Some(equal) = catalog.equal(src, dest, bypass_cache)? {
-            return Ok(equal);
+    let (catalog, matching_timestamps) = match check {
+        ContentCheck::Managed {
+            catalog,
+            matching_timestamps,
+            bypass_cache,
+        } => {
+            if let Some(equal) = catalog.equal(src, dest, bypass_cache)? {
+                return Ok(equal);
+            }
+            (Some(catalog), matching_timestamps || bypass_cache)
         }
-        return contents_match(
-            src,
-            dest,
-            if matching_timestamps || bypass_cache {
-                ContentCheck::MatchingTimestamps
-            } else {
-                ContentCheck::AmbiguousTimestamps
-            },
-        );
-    }
+        ContentCheck::MatchingTimestamps => (None, true),
+        ContentCheck::AmbiguousTimestamps => (None, false),
+    };
     let source_file = fs::File::open(src)?;
     let saved_file = fs::File::open(dest)?;
     #[cfg(windows)]
-    if matches!(check, ContentCheck::AmbiguousTimestamps) {
-        return crate::content_cache::equal(src, dest, &source_file, &saved_file);
+    if !matching_timestamps {
+        return crate::content_cache::equal(src, dest, &source_file, &saved_file, catalog);
     }
     #[cfg(not(windows))]
-    let _ = check;
-    compare_open_files(&source_file, &saved_file)
+    let _ = matching_timestamps;
+    compare_open_files(&source_file, &saved_file, catalog)
 }
 
 #[cfg(all(test, windows))]
 thread_local! { static BODY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-pub(crate) fn compare_open_files(source: &fs::File, saved: &fs::File) -> io::Result<bool> {
+pub(crate) fn compare_open_files(
+    source: &fs::File,
+    saved: &fs::File,
+    catalog: Option<&crate::catalog::Catalog>,
+) -> io::Result<bool> {
     use std::io::{BufRead, BufReader};
     #[cfg(all(test, windows))]
     BODY_COMPARISONS.set(BODY_COMPARISONS.get() + 1);
     let mut a = BufReader::new(source);
     let mut b = BufReader::new(saved);
     loop {
+        crate::catalog::check_status(catalog)?;
         let left = a.fill_buf()?;
         let right = b.fill_buf()?;
         let count = left.len().min(right.len());
@@ -2177,13 +2183,14 @@ fn journal_matching_files(
     };
     let disk = match &pair.destination {
         Some(v) => v.tree.clone(),
-        None => std::sync::Arc::new(sync::destination_tree(dest).ok()?),
+        None => std::sync::Arc::new(sync::destination_tree_for_status(dest, catalog).ok()?),
     };
     if mirror && source.len() != disk.len() {
         return None;
     }
     let mut count = 0;
     for (path, entry) in source.iter() {
+        crate::catalog::check_status(catalog).ok()?;
         let saved = disk.get(path);
         if !(saved == Some(entry) && pair.verified_entry(path))
             && entry
@@ -2283,6 +2290,7 @@ pub(crate) fn backup_custom_target<F>(
 where
     F: FnMut(&str, usize, usize, usize, u64),
 {
+    on_step("バックアップ初期化中...", 0, 0, 0, 0);
     let mut result = BackupResult {
         repo_name: target.name.clone(),
         timestamp: Local::now().to_rfc3339(),
@@ -2711,6 +2719,9 @@ pub(crate) fn custom_target_needs_backup(
 ) -> bool {
     let global_excludes = options.excludes;
     let catalog = options.catalog;
+    if crate::catalog::check_status(catalog).is_err() {
+        return true;
+    }
     let Some(dest) = resolve_custom_target_dest_root(target, backup_dest) else {
         return true;
     };
@@ -2719,7 +2730,7 @@ pub(crate) fn custom_target_needs_backup(
     }
     if let Some(catalog) = catalog.filter(|c| c.manages_payload_root(&dest, !target.is_directory)) {
         return custom_payload(target, &dest, global_excludes).map_or(true, |payload| {
-            payload.needs_backup(catalog.ledger(), options.compare_contents, false, || {
+            payload.needs_backup(catalog, options.compare_contents, false, || {
                 custom_observation(target, &dest, global_excludes, options.journal)
             })
         });
@@ -2744,6 +2755,9 @@ pub(crate) fn custom_target_needs_backup(
             .is_none();
         }
     }
+    if crate::catalog::check_status(catalog).is_err() {
+        return true;
+    }
     if target.is_directory && target.sync_deletions {
         let source = Path::new(&target.path);
         return sync::folder_scope(source, &dest, None).map_or(true, |scope| {
@@ -2762,6 +2776,7 @@ pub(crate) fn custom_target_needs_backup(
         ContentCheck::AmbiguousTimestamps
     };
     visit_custom_files(target, &dest, global_excludes, |src, dest, meta| {
+        crate::catalog::check_status(catalog).map_err(|e| e.to_string())?;
         Ok(if meta.is_dir() {
             !dest.is_dir()
         } else {
