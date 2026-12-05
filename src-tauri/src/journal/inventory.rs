@@ -111,6 +111,25 @@ fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
 }
 
+impl Child {
+    fn file_entry(&self) -> io::Result<Entry> {
+        const EPOCH: u64 = 116444736000000000;
+        let ticks = self.modified.abs_diff(EPOCH);
+        let time = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+        let modified = if self.modified >= EPOCH {
+            UNIX_EPOCH.checked_add(time)
+        } else {
+            UNIX_EPOCH.checked_sub(time)
+        }
+        .ok_or_else(invalid)?;
+        Ok(Entry::File {
+            size: self.size,
+            modified,
+            git_dirty: false,
+        })
+    }
+}
+
 impl Index {
     fn materialize(
         disk: DiskIndex,
@@ -132,15 +151,6 @@ impl Index {
                     }
                 } else {
                     parents.entry(c.id).or_default().push(listing.id);
-                    const EPOCH: u64 = 116444736000000000;
-                    let ticks = c.modified.abs_diff(EPOCH);
-                    let time = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
-                    let modified = if c.modified >= EPOCH {
-                        UNIX_EPOCH.checked_add(time)
-                    } else {
-                        UNIX_EPOCH.checked_sub(time)
-                    }
-                    .ok_or_else(invalid)?;
                     if git_dirs {
                         for parent in child
                             .ancestors()
@@ -150,14 +160,7 @@ impl Index {
                             tree.insert(parent.to_owned(), Entry::Directory);
                         }
                     }
-                    tree.insert(
-                        child,
-                        Entry::File {
-                            size: c.size,
-                            modified,
-                            git_dirty: false,
-                        },
-                    );
+                    tree.insert(child, c.file_entry()?);
                 }
             }
         }
@@ -213,7 +216,7 @@ impl Index {
         let mut pending = vec![(PathBuf::new(), volume.identity.root)];
         let mut dirs = BTreeMap::new();
         while let Some((path, id)) = pending.pop() {
-            let children = ntfs::children(root, &path, id, access, include)?;
+            let children = ntfs::children(root, &path, id, access, include, |_, _| None)?;
             pending.extend(
                 children
                     .iter()
@@ -249,9 +252,23 @@ impl Index {
             return Ok((self, false));
         }
         let mut changed = HashSet::new();
+        let mut same_members = true;
+        let mut file_updates = Vec::new();
         for path in &dirty.directories {
             let listing = self.disk.dirs.get_mut(path).ok_or_else(invalid)?;
-            let children = ntfs::children(root, path, listing.id, access, include)?;
+            let mut previous: HashMap<_, _> = listing
+                .children
+                .iter()
+                .map(|c| (c.name.as_str(), c))
+                .collect();
+            let children = ntfs::children(root, path, listing.id, access, include, |name, id| {
+                // dirty() includes changes through every known hard link. observe()
+                // replays again before publishing, including events during this read.
+                previous
+                    .get(name)
+                    .filter(|c| !c.dir && c.id == id && !dirty.ids.contains(&id))
+                    .map(|c| (c.size, c.modified))
+            })?;
             let dirs = |children: &[Child]| {
                 children
                     .iter()
@@ -264,25 +281,35 @@ impl Index {
             }
             // Keep both names of a rename and every in-scope hard link. Also
             // include metadata differences found by the stable directory read.
-            let mut previous: HashMap<_, _> = listing
-                .children
-                .iter()
-                .map(|c| (c.name.as_str(), c))
-                .collect();
             for child in &children {
                 let old = previous.remove(child.name.as_str());
                 if dirty.ids.contains(&child.id) || old != Some(child) {
-                    changed.insert(path.join(&child.name));
+                    let child_path = path.join(&child.name);
+                    if old.is_none_or(|c| c.id != child.id || c.dir != child.dir) {
+                        same_members = false;
+                    } else if same_members && !child.dir && old != Some(child) {
+                        file_updates.push((child_path.clone(), child.file_entry()?));
+                    }
+                    changed.insert(child_path);
                 }
             }
+            same_members &= previous.is_empty();
             changed.extend(previous.into_keys().map(|name| path.join(name)));
             listing.children = children;
         }
         let previous = std::mem::replace(&mut self.disk.token, uuid::Uuid::new_v4().to_string());
-        Ok((
-            Self::materialize(self.disk, git_dirs, Some((previous, Arc::new(changed))))?,
-            true,
-        ))
+        let delta = Some((previous, Arc::new(changed)));
+        if !same_members {
+            return Ok((Self::materialize(self.disk, git_dirs, delta)?, true));
+        }
+        // Same paths and IDs: directory and hard-link indexes are still exact.
+        // A caller holding the previous view must keep its pre-copy snapshot.
+        if !file_updates.is_empty() {
+            Arc::make_mut(&mut self.view.tree).extend(file_updates);
+        }
+        self.view.token.clone_from(&self.disk.token);
+        self.view.delta = delta;
+        Ok((self, true))
     }
 
     fn load(path: &Path, git_dirs: bool) -> Option<Self> {
@@ -355,6 +382,8 @@ impl Cache {
         access: ntfs::FileAccess,
         include: &impl Fn(&Path, bool) -> bool,
     ) -> Option<View> {
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         let volume = ntfs::Volume::open(root).ok()?;
         let path = self.dir.join(format!("root-{key}.json"));
         let mut roots = self.roots.lock().ok()?;
@@ -393,6 +422,8 @@ impl Cache {
             delta: index.view.delta.clone(),
         };
         roots.insert(key.to_owned(), StoredIndex::Full(index));
+        #[cfg(test)]
+        super::INDEX_TIME.set(super::INDEX_TIME.get() + start.elapsed());
         Some(view)
     }
 }

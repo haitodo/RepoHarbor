@@ -13,6 +13,17 @@ mod inventory;
 #[cfg(windows)]
 mod ntfs;
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static INDEX_TIME: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    static INDEX_FILE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn take_index_metrics() -> (std::time::Duration, usize) {
+    (INDEX_TIME.take(), INDEX_FILE_CHECKS.take())
+}
+
 static APP_CACHE: OnceLock<Cache> = OnceLock::new();
 pub fn initialize(dir: PathBuf) {
     let _ = APP_CACHE.set(Cache::new(dir));
@@ -356,6 +367,66 @@ mod tests {
             .unwrap()
             .tree
             .contains_key(Path::new("b/other")));
+    }
+
+    #[test]
+    #[ignore = "requires a readable, active NTFS journal"]
+    fn incremental_inventory_rechecks_linked_ids_and_preserves_old_views() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let cache = Cache::new(temp.path().join("cache"));
+        for parent in ["a", "b"] {
+            fs::create_dir_all(root.join(parent)).unwrap();
+            fs::write(root.join(parent).join("neighbor"), b"stable").unwrap();
+        }
+        let file = root.join("a/doc");
+        let alias = root.join("b/alias");
+        let external = temp.path().join("outside");
+        fs::write(&file, b"one").unwrap();
+        fs::hard_link(&file, &alias).unwrap();
+        fs::hard_link(&file, &external).unwrap();
+        let observe = || {
+            cache.observe(
+                &root,
+                "test",
+                "",
+                false,
+                ntfs::FileAccess::CheckWriters,
+                &|_, _| true,
+            )
+        };
+        let before = observe().unwrap();
+        take_index_metrics();
+        fs::write(&external, b"longer").unwrap();
+        let updated = observe().unwrap();
+        assert_eq!(take_index_metrics().1, 2);
+        let (_, names) = updated.delta.as_ref().unwrap();
+        for path in ["a/doc", "b/alias"].map(Path::new) {
+            assert!(names.contains(path));
+            assert!(matches!(
+                before.tree[path],
+                crate::sync::Entry::File { size: 3, .. }
+            ));
+            assert!(matches!(
+                updated.tree[path],
+                crate::sync::Entry::File { size: 6, .. }
+            ));
+        }
+        // A new ID under the old name and a rename of the original ID.
+        fs::rename(&file, root.join("a/moved")).unwrap();
+        fs::write(&file, b"replacement").unwrap();
+        let replaced = observe().unwrap();
+        let (_, names) = replaced.delta.as_ref().unwrap();
+        assert!(names.contains(Path::new("a/moved")) && names.contains(Path::new("a/doc")));
+        assert!(matches!(
+            replaced.tree[Path::new("a/doc")],
+            crate::sync::Entry::File { size: 11, .. }
+        ));
+        fs::write(external, b"linked").unwrap();
+        let last = observe().unwrap();
+        let (_, names) = last.delta.unwrap();
+        assert!(names.contains(Path::new("a/moved")) && names.contains(Path::new("b/alias")));
+        assert!(!names.contains(Path::new("a/doc")));
     }
 
     #[test]

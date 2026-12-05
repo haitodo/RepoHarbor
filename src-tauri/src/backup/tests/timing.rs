@@ -421,7 +421,7 @@ fn time_backup_workload() {
     let case = std::env::var("REPOHARBOR_BENCH_CASE").unwrap_or_else(|_| "medium".into());
     let (count, size): (usize, u64) = match case.as_str() {
         "small" | "flat" => (10_000, 4 * 1024),
-        "medium" | "mixed" => (4096, 16 * 1024),
+        "medium" | "medium-clustered" | "mixed" => (4096, 16 * 1024),
         "large" => {
             let gib: u64 = std::env::var("REPOHARBOR_BENCH_LARGE_GIB")
                 .map_or(1, |value| value.parse().unwrap());
@@ -457,6 +457,12 @@ fn time_backup_workload() {
             (PathBuf::from(path), size)
         })
         .collect();
+    // Keep the fixture, creation order and verification order identical. Only the
+    // 41 modified paths differ between medium (41 parents) and medium-clustered (one).
+    let stride = if case == "medium-clustered" { 64 } else { 1 };
+    let updates = || files.iter().step_by(stride).take(changed);
+    let updated_bytes: u64 = updates().map(|(_, size)| *size).sum();
+    let total_bytes: u64 = files.iter().map(|(_, size)| *size).sum();
     let original = vec![0x5a; 1024 * 1024];
     let updated = vec![0xa5; original.len()];
     let mut buffer = vec![0; original.len()];
@@ -497,8 +503,13 @@ fn time_backup_workload() {
             ("unchanged", 0),
             ("reopened", 0),
         ] {
+            let bytes = match stage {
+                "initial" => total_bytes,
+                "incremental" => updated_bytes,
+                _ => 0,
+            };
             if stage == "incremental" {
-                for (path, size) in &files[..changed] {
+                for (path, size) in updates() {
                     write_file(&source.join(path), *size, &updated, mtime(1_700_000_010));
                 }
             }
@@ -511,6 +522,8 @@ fn time_backup_workload() {
                     let Some(port) = rclone_port else { continue };
                     ("rclone", &reference, time_rclone(&source, &reference, port))
                 } else {
+                    #[cfg(windows)]
+                    crate::journal::take_index_metrics();
                     let start = Instant::now();
                     let catalog =
                         managed.then(|| crate::catalog::Catalog::open(trial_dir.path()).unwrap());
@@ -533,10 +546,16 @@ fn time_backup_workload() {
                     let elapsed = start.elapsed();
                     assert!(result.success, "{}", result.message);
                     assert_eq!(result.source_files_copied, copies);
-                    assert_eq!(
-                        result.bytes_transferred,
-                        files[..copies].iter().map(|(_, size)| size).sum::<u64>()
-                    );
+                    assert_eq!(result.bytes_transferred, bytes);
+                    #[cfg(windows)]
+                    if journaled {
+                        let (index_time, opens) = crate::journal::take_index_metrics();
+                        eprintln!(
+                            "trial={trial} {stage} IndexMs={:.3} IndexedFileChecks={opens} {}",
+                            index_time.as_secs_f64() * 1000.0,
+                            result.message
+                        );
+                    }
                     if let Some(metrics) = fs::read_dir(trial_dir.path().join("Logs"))
                         .unwrap()
                         .filter_map(Result::ok)
@@ -555,7 +574,6 @@ fn time_backup_workload() {
                     }
                     ("RepoHarbor", &destination, elapsed)
                 };
-                let bytes = files[..copies].iter().map(|(_, size)| size).sum::<u64>();
                 eprintln!(
                     "{engine} trial={trial} {stage} {:.3} ms, {:.0} files/s, {:.1} MiB/s",
                     time.as_secs_f64() * 1000.0,
@@ -571,7 +589,8 @@ fn time_backup_workload() {
                     continue;
                 }
                 for (i, (path, size)) in files.iter().enumerate() {
-                    let expected = if stage != "initial" && i < changed {
+                    let expected = if stage != "initial" && i % stride == 0 && i / stride < changed
+                    {
                         &updated
                     } else {
                         &original
@@ -593,7 +612,7 @@ fn time_backup_workload() {
                 }
             }
         }
-        for (path, size) in &files[..changed] {
+        for (path, size) in updates() {
             write_file(&source.join(path), *size, &original, mtime(1_700_000_000));
         }
     }

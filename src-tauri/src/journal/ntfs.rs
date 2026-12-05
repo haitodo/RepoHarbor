@@ -53,6 +53,8 @@ pub(super) enum FileAccess {
 
 impl FileAccess {
     fn metadata(self, path: &Path) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        #[cfg(test)]
+        super::INDEX_FILE_CHECKS.set(super::INDEX_FILE_CHECKS.get() + 1);
         let mut open = OpenOptions::new();
         open.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
@@ -266,8 +268,10 @@ pub(super) fn children(
     expected: u64,
     access: FileAccess,
     include: &impl Fn(&Path, bool) -> bool,
+    known_file: impl Fn(&str, u64) -> Option<(u64, u64)>,
 ) -> io::Result<Vec<Child>> {
-    let dir = directory(&root.join(relative))?;
+    let absolute = root.join(relative);
+    let dir = directory(&absolute)?;
     if id(&info(&dir)?) != expected {
         return Err(invalid());
     }
@@ -330,17 +334,34 @@ pub(super) fn children(
                 let (size, modified) = if is_dir {
                     (0, 0)
                 } else {
-                    let current = access.metadata(&root.join(relative).join(&name))?;
-                    if id(&current) != child_id
-                        || current.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
-                    {
-                        return Err(invalid());
+                    let listed = (
+                        u64::from_le_bytes(bytes(
+                            record,
+                            offset_of!(FILE_ID_BOTH_DIR_INFO, EndOfFile),
+                        )?),
+                        u64::from_le_bytes(bytes(
+                            record,
+                            offset_of!(FILE_ID_BOTH_DIR_INFO, LastWriteTime),
+                        )?),
+                    );
+                    if known_file(&name, child_id) == Some(listed) {
+                        listed
+                    } else {
+                        // Directory times may be stale for hard links. New or journalled
+                        // files still require the writer and identity checks on a handle.
+                        let current = access.metadata(&absolute.join(&name))?;
+                        if id(&current) != child_id
+                            || current.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                        {
+                            return Err(invalid());
+                        }
+                        (
+                            (u64::from(current.nFileSizeHigh) << 32)
+                                | u64::from(current.nFileSizeLow),
+                            (u64::from(current.ftLastWriteTime.dwHighDateTime) << 32)
+                                | u64::from(current.ftLastWriteTime.dwLowDateTime),
+                        )
                     }
-                    (
-                        (u64::from(current.nFileSizeHigh) << 32) | u64::from(current.nFileSizeLow),
-                        (u64::from(current.ftLastWriteTime.dwHighDateTime) << 32)
-                            | u64::from(current.ftLastWriteTime.dwLowDateTime),
-                    )
                 };
                 result.push(Child {
                     name,

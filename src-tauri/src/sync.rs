@@ -28,7 +28,7 @@ const COMPARING: &str = "差分検査中...";
 pub(crate) const RECHECKING: &str = "保存先を再確認中...";
 const PUBLISHING: &str = "差分ファイルを保存中...";
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Entry {
     Directory,
     File {
