@@ -1,3 +1,6 @@
+#[cfg(test)]
+use crate::copy_engine::copy_file_safely;
+use crate::copy_engine::{copy_additive, timed, CopyJob, CopyMetrics};
 use crate::matcher::{local_changed, output_paths, outputs_exist};
 use crate::models::{
     BackupResult, BackupStateEntry, BackupStateMap, CustomBackupTarget, MatchedRepo,
@@ -6,14 +9,16 @@ use crate::repo_storage::{bind_backup, github_repo};
 use crate::scanner::inspect_git_repository;
 use crate::sync::{self, ConfirmSync, Entry, FolderSync, SyncOutcome, Tree};
 use chrono::Local;
-use filetime::{set_file_mtime, FileTime};
+#[cfg(test)]
+use filetime::set_file_mtime;
+use filetime::FileTime;
 use glob::Pattern;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use walkdir::WalkDir;
 
 #[cfg(target_os = "windows")]
@@ -29,7 +34,7 @@ fn create_silent_command(program: &str) -> Command {
     cmd
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct CopyStats {
     pub checked: usize,
     pub skipped: usize,
@@ -78,59 +83,6 @@ pub(crate) struct BackupOptions<'a> {
     pub compare_contents: bool,
 }
 
-/// Copy through a temporary file so an interrupted backup never leaves a
-/// truncated destination file. The final rename is atomic on the same volume.
-pub(crate) fn copy_file_safely(src: &Path, dest: &Path) -> io::Result<u64> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent"))?;
-    fs::create_dir_all(parent)?;
-
-    let temp = tempfile::Builder::new()
-        .prefix(".repoharbor-")
-        .tempfile_in(parent)?
-        .into_temp_path();
-    let result = copy_to_staging(src, &temp).and_then(|bytes| {
-        install_temp_file(&temp, dest)?;
-        Ok(bytes)
-    });
-    if result.is_err() {
-        let _ = remove_file_safely(&temp);
-    }
-    result
-}
-
-/// The caller owns this unpublished file and publishes it after validation.
-pub(crate) fn copy_to_staging(src: &Path, temp: &Path) -> io::Result<u64> {
-    let before = fs::metadata(src)?;
-    let bytes = fs::copy(src, temp)?;
-    let after = fs::metadata(src)?;
-    if bytes != before.len() || bytes != after.len() || before.modified()? != after.modified()? {
-        return Err(io::Error::other(format!(
-            "コピー中にファイルが変更されました: {}",
-            src.display()
-        )));
-    }
-    let copied = fs::metadata(temp)?;
-    if copied.modified()? != before.modified()? {
-        // fs::copy also copies the read-only attribute. Windows denies opening
-        // that copy for a timestamp change until the attribute is cleared.
-        #[cfg(windows)]
-        if copied.permissions().readonly() {
-            let mut writable = copied.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            writable.set_readonly(false);
-            fs::set_permissions(temp, writable)?;
-        }
-        set_file_mtime(temp, FileTime::from_last_modification_time(&before))?;
-        #[cfg(windows)]
-        if copied.permissions().readonly() {
-            fs::set_permissions(temp, copied.permissions())?;
-        }
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn install_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
     let replaced = fs::rename(temp, dest);
     #[cfg(windows)]
@@ -155,7 +107,7 @@ pub(crate) fn install_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
     replaced
 }
 
-fn remove_file_safely(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_file_safely(path: &Path) -> io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_symlink() && meta.permissions().readonly() {
             let mut perms = meta.permissions();
@@ -388,6 +340,7 @@ where
     };
 
     let mut bundle_rel_path = None;
+    let mut copy_metrics = CopyMetrics::default();
     let mut sync_scope = None;
     let mut sync_changed = false;
     let mut mirror_current = false;
@@ -396,14 +349,22 @@ where
         let local_path = Path::new(local_path_str);
         if local_path.exists() {
             // ローカルバックアップ用ディレクトリを作成
-            if !repo.sync_deletions {
+            let new_folder = !repo.sync_deletions
+                && options.catalog.is_some_and(|c| {
+                    fs::symlink_metadata(&repos_dir)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && c.manages_folder(&repos_dir)
+                });
+            if !repo.sync_deletions && !new_folder {
                 if let Err(error) = fs::create_dir_all(&repos_dir) {
                     return fail(format!("保存先を作成できません: {error}"));
                 }
             }
 
             // 1. ローカルソースコードの差分コピー
+            let last_progress = std::cell::Cell::new(CopyStats::default());
             let report_source = |stats: &CopyStats| {
+                last_progress.set(*stats);
                 on_step(
                     "ソースファイルの差分確認・コピー中...",
                     stats.checked,
@@ -430,12 +391,16 @@ where
                         repo.sync_deletions,
                     )
                 });
-            let copy = if repo.sync_deletions {
+            let copy = if repo.sync_deletions || new_folder {
                 let folder = FolderSync {
+                    new_only: new_folder,
                     name: &repo.name,
                     source: local_path,
                     destination: &repos_dir,
-                    managed_destination: options.catalog.is_some(),
+                    managed_destination: new_folder
+                        || options
+                            .catalog
+                            .is_some_and(|catalog| catalog.manages_folder(&repos_dir)),
                     previous_scope,
                     confirm,
                     revision: repo.sync_revision.as_deref(),
@@ -447,13 +412,19 @@ where
                 folder
                     .run(
                         || local_tree(local_path, &repos_dir, &compiled_patterns, dirty),
-                        report_source,
+                        &mut copy_metrics,
+                        |_, stats| report_source(stats),
                     )
                     .map(|outcome| {
-                        sync_changed = outcome.changed || previous_scope != Some(&outcome.scope);
-                        result.message = sync_message(&outcome);
-                        result.retired_entries = outcome.retired;
-                        sync_scope = Some(outcome.scope);
+                        if repo.sync_deletions {
+                            sync_changed =
+                                outcome.changed || previous_scope != Some(&outcome.scope);
+                            result.message = sync_message(&outcome);
+                            result.retired_entries = outcome.retired;
+                            sync_scope = Some(outcome.scope);
+                        } else {
+                            sync_changed = outcome.changed;
+                        }
                         outcome.stats
                     })
             } else if let Some(count) = journal.as_ref().and_then(|p| p.unchanged()) {
@@ -464,6 +435,22 @@ where
                 };
                 report_source(&stats);
                 Ok(stats)
+            } else if let Some(inventories) =
+                journal.as_ref().and_then(journal_trees).filter(|_| {
+                    options
+                        .catalog
+                        .is_some_and(|c| c.manages_folder(&repos_dir))
+                })
+            {
+                copy_journal_additions(
+                    local_path,
+                    &repos_dir,
+                    inventories,
+                    options.catalog,
+                    &mut copy_metrics,
+                    report_source,
+                )
+                .map(|(stats, _)| stats)
             } else {
                 copy_local_source_files(
                     local_path,
@@ -476,12 +463,26 @@ where
                     ),
                     journal.as_ref(),
                     options.catalog,
+                    &mut copy_metrics,
                     report_source,
                 )
             };
             match copy {
                 Ok(stats) => {
-                    if !repo.sync_deletions && stats.copied == 0 {
+                    if (stats.copied > 0 || sync_changed)
+                        && options
+                            .catalog
+                            .is_some_and(|c| c.manages_folder(&repos_dir))
+                    {
+                        if let Some((pair, cache)) = journal.as_ref().zip(options.journal) {
+                            pair.confirm_publication(
+                                cache,
+                                &repos_dir,
+                                repo.sync_deletions,
+                                stats.checked,
+                            );
+                        }
+                    } else if !repo.sync_deletions && stats.copied == 0 {
                         if let Some(pair) = &journal {
                             pair.confirm(stats.checked);
                         }
@@ -498,6 +499,11 @@ where
                     };
                 }
                 Err(e) => {
+                    let stats = last_progress.get();
+                    result.source_files_copied = stats.copied;
+                    result.files_checked = stats.checked;
+                    result.files_skipped = stats.skipped;
+                    result.bytes_transferred = stats.bytes;
                     result.success = false;
                     result
                         .message
@@ -640,7 +646,7 @@ where
         "FAILED"
     };
     let log_entry = format!(
-        "[{}] Repo: {}, Status: {}, Checked: {}, Skipped: {}, Copied: {} files, Bytes: {}, Bundle: {}, Message: {}\n",
+        "[{}] Repo: {}, Status: {}, Checked: {}, Skipped: {}, Copied: {} files, Bytes: {}, Bundle: {}, Message: {}{copy_metrics}\n",
         timestamp,
         repo.name,
         status_str,
@@ -668,10 +674,13 @@ fn copy_local_source_files(
     (compare_contents, verify_existing, verify_dirty): (bool, bool, bool),
     journal: Option<&crate::journal::Pair>,
     catalog: Option<&crate::catalog::Catalog>,
+    metrics: &mut CopyMetrics,
     report_progress: impl Fn(&CopyStats),
 ) -> Result<CopyStats, String> {
     let mut stats = CopyStats::default();
-    visit_local_source_files(
+    let mut jobs = Vec::new();
+    let start = Instant::now();
+    let visit = visit_local_source_files(
         src_dir,
         dest_dir,
         exclude_patterns,
@@ -688,11 +697,13 @@ fn copy_local_source_files(
             } else {
                 ContentCheck::AmbiguousTimestamps
             };
-            if file_needs_copy(src, meta, dest, check.managed(catalog, compare_contents)) {
-                let bytes = copy_with_catalog(src, dest, catalog)
-                    .map_err(|e| format!("{}: {e}", src.display()))?;
-                stats.copied += 1;
-                stats.bytes += bytes;
+            if timed(&mut metrics.comparison, || {
+                file_needs_copy(src, meta, dest, check.managed(catalog, compare_contents))
+            }) {
+                jobs.push(
+                    CopyJob::from_metadata(src, dest, meta)
+                        .map_err(|e| format!("{}: {e}", src.display()))?,
+                );
             } else {
                 stats.skipped += 1;
             }
@@ -701,8 +712,21 @@ fn copy_local_source_files(
             }
             Ok(false)
         },
-    )?;
+    );
+    metrics.discovery = start.elapsed().saturating_sub(metrics.comparison);
+    let outcome = visit.and_then(|_| {
+        copy_additive(
+            src_dir,
+            dest_dir,
+            jobs,
+            catalog,
+            &mut stats,
+            metrics,
+            &report_progress,
+        )
+    });
     report_progress(&stats);
+    outcome?;
     Ok(stats)
 }
 
@@ -1187,21 +1211,6 @@ fn contents_match(src: &Path, dest: &Path, check: ContentCheck) -> io::Result<bo
     #[cfg(not(windows))]
     let _ = check;
     compare_open_files(&source_file, &saved_file)
-}
-
-fn copy_with_catalog(
-    src: &Path,
-    dest: &Path,
-    catalog: Option<&crate::catalog::Catalog>,
-) -> io::Result<u64> {
-    if let Some(c) = catalog {
-        c.before_write(dest, false)?;
-    }
-    let bytes = copy_file_safely(src, dest)?;
-    if let Some(c) = catalog {
-        let _ = c.copied(src, dest);
-    }
-    Ok(bytes)
 }
 
 #[cfg(all(test, windows))]
@@ -1713,6 +1722,9 @@ fn custom_journal(
     let cache = options
         .journal
         .filter(|_| target.is_directory && !options.compare_contents)?;
+    if !dest.is_dir() && !options.catalog.is_some_and(|c| c.manages_folder(dest)) {
+        return None;
+    }
     let rules: Vec<_> = options
         .excludes
         .iter()
@@ -1891,19 +1903,88 @@ fn journal_matching_files(
     }
     let mut count = 0;
     for (path, entry) in source.iter() {
-        if entry.needs_copy(
-            disk.get(path),
-            &src.join(path),
-            &dest.join(path),
-            pair.verify(path),
-            false,
-            catalog,
-        ) {
+        let saved = disk.get(path);
+        if !(saved == Some(entry) && pair.verified_entry(path))
+            && entry.needs_copy(
+                saved,
+                &src.join(path),
+                &dest.join(path),
+                pair.verify(path),
+                false,
+                catalog,
+            )
+        {
             return None;
         }
         count += usize::from(matches!(entry, Entry::File { .. }));
     }
     Some(count)
+}
+
+fn journal_trees(pair: &crate::journal::Pair) -> Option<(&crate::journal::Pair, &Tree, &Tree)> {
+    Some((
+        pair,
+        &pair.source.as_ref()?.tree,
+        &pair.destination.as_ref()?.tree,
+    ))
+}
+
+// Both inventories were checked for links, unstable writers, policy and journal
+// continuity. The common-root lock keeps the destination stable through publication.
+fn copy_journal_additions(
+    source: &Path,
+    destination: &Path,
+    (pair, original, disk): (&crate::journal::Pair, &Tree, &Tree),
+    catalog: Option<&crate::catalog::Catalog>,
+    metrics: &mut CopyMetrics,
+    mut report: impl FnMut(&CopyStats),
+) -> Result<(CopyStats, bool), String> {
+    let mut stats = CopyStats::default();
+    let mut jobs = Vec::new();
+    let mut created = false;
+    let planned = timed(&mut metrics.comparison, || -> Result<(), String> {
+        for (path, entry) in original {
+            let Entry::File { size, modified, .. } = entry else {
+                if disk.get(path) != Some(&Entry::Directory) {
+                    let dir = destination.join(path);
+                    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    created = true;
+                }
+                continue;
+            };
+            stats.checked += 1;
+            let saved = disk.get(path);
+            if saved == Some(entry) && !pair.verify(path) {
+                stats.skipped += 1;
+            } else {
+                let src = source.join(path);
+                let dest = destination.join(path);
+                if entry.needs_copy(saved, &src, &dest, true, false, catalog) {
+                    jobs.push(CopyJob::new(src, dest, *size, *modified));
+                } else {
+                    stats.skipped += 1;
+                }
+            }
+            if stats.checked.is_multiple_of(50) {
+                report(&stats);
+            }
+        }
+        Ok(())
+    });
+    let outcome = planned.and_then(|_| {
+        copy_additive(
+            source,
+            destination,
+            jobs,
+            catalog,
+            &mut stats,
+            metrics,
+            &mut report,
+        )
+    });
+    report(&stats);
+    outcome?;
+    Ok((stats, created))
 }
 
 pub(crate) fn backup_custom_target<F>(
@@ -1949,19 +2030,30 @@ where
     let journal = custom_journal(target, &dest_root, options);
     let journal_unchanged = journal.as_ref().and_then(|p| p.unchanged()).is_some();
     let mut created_directory = false;
-    let outcome = if target.is_directory && target.sync_deletions {
+    let mut copy_metrics = CopyMetrics::default();
+    let folder_with_catalog = target.is_directory && options.catalog.is_some();
+    let missing = folder_with_catalog
+        && !journal_unchanged
+        && !target.sync_deletions
+        && fs::symlink_metadata(&dest_root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let inventories = journal.as_ref().and_then(journal_trees);
+    let common_folder = folder_with_catalog
+        && !journal_unchanged
+        && (target.sync_deletions || missing || inventories.is_some())
+        && options
+            .catalog
+            .is_some_and(|c| c.manages_folder(&dest_root));
+    let new_folder = common_folder && missing;
+    let outcome = if target.is_directory && (target.sync_deletions || new_folder) {
         if !journal_unchanged {
             on_step("ファイル一覧を取得中...", 0, 0, 0, 0);
         }
         let folder = FolderSync {
+            new_only: new_folder,
             name: &target.name,
             source: Path::new(&target.path),
             destination: &dest_root,
-            managed_destination: options.catalog.is_some()
-                && target
-                    .custom_destination
-                    .as_deref()
-                    .is_none_or(|s| s.trim().is_empty()),
+            managed_destination: common_folder,
             previous_scope: target.sync_scope.as_deref(),
             confirm,
             revision: None,
@@ -1973,12 +2065,17 @@ where
         folder
             .run(
                 || custom_tree(target, &dest_root, options.excludes),
-                |stats| {
+                &mut copy_metrics,
+                |step, stats| {
+                    result.files_checked = stats.checked;
+                    result.files_skipped = stats.skipped;
+                    result.source_files_copied = stats.copied;
+                    result.bytes_transferred = stats.bytes;
                     on_step(
                         if journal_unchanged {
                             "変更ジャーナル確認済み"
                         } else {
-                            "差分検査中..."
+                            step
                         },
                         stats.checked,
                         stats.skipped,
@@ -1988,6 +2085,11 @@ where
                 },
             )
             .map(|sync| {
+                if new_folder {
+                    created_directory = true;
+                    target.sync_scope = None;
+                    return;
+                }
                 created_directory =
                     sync.changed || target.sync_scope.as_deref() != Some(&sync.scope);
                 result.message = sync_message(&sync);
@@ -1997,13 +2099,37 @@ where
                         sync.stats.skipped
                     );
                 }
-                result.files_checked = sync.stats.checked;
-                result.files_skipped = sync.stats.skipped;
-                result.source_files_copied = sync.stats.copied;
-                result.bytes_transferred = sync.stats.bytes;
                 result.retired_entries = sync.retired;
                 target.sync_scope = Some(sync.scope);
             })
+    } else if let Some(inventories) = inventories.filter(|_| common_folder) {
+        target.sync_scope = None;
+        copy_journal_additions(
+            source,
+            &dest_root,
+            inventories,
+            options.catalog,
+            &mut copy_metrics,
+            |stats| {
+                result.files_checked = stats.checked;
+                result.files_skipped = stats.skipped;
+                result.source_files_copied = stats.copied;
+                result.bytes_transferred = stats.bytes;
+                on_step(
+                    "差分検査・保存中...",
+                    stats.checked,
+                    stats.skipped,
+                    stats.copied,
+                    stats.bytes,
+                );
+            },
+        )
+        .map(|(stats, created)| {
+            created_directory = created;
+            if !created && stats.copied == 0 {
+                inventories.0.confirm(stats.checked);
+            }
+        })
     } else if let Some(count) = journal.as_ref().and_then(|p| {
         let count = journal_matching_files(source, &dest_root, p, false, options.catalog, || {
             custom_tree(target, &dest_root, options.excludes)
@@ -2030,15 +2156,18 @@ where
         } else {
             ContentCheck::AmbiguousTimestamps
         };
+        let mut stats = CopyStats::default();
+        let mut jobs = Vec::new();
         let mut listing = DestinationFiles::default();
-        visit_custom_files(target, &dest_root, options.excludes, |src, dest, meta| {
+        let start = Instant::now();
+        let visit = visit_custom_files(target, &dest_root, options.excludes, |src, dest, meta| {
             if meta.is_dir() {
                 if !dest.is_dir() {
                     fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
                     created_directory = true;
                 }
             } else {
-                result.files_checked += 1;
+                stats.checked += 1;
                 let check = if journal
                     .as_ref()
                     .is_some_and(|p| dest.strip_prefix(&dest_root).is_ok_and(|r| p.verify(r)))
@@ -2047,37 +2176,73 @@ where
                 } else {
                     check
                 };
-                if listing.needs_copy(
-                    src,
-                    meta,
-                    dest,
-                    check.managed(options.catalog, options.compare_contents),
-                    target.is_directory,
-                ) {
-                    let bytes = copy_with_catalog(src, dest, options.catalog)
-                        .map_err(|e| format!("{}: {e}", src.display()))?;
-                    result.source_files_copied += 1;
-                    result.bytes_transferred += bytes;
+                if timed(&mut copy_metrics.comparison, || {
+                    listing.needs_copy(
+                        src,
+                        meta,
+                        dest,
+                        check.managed(options.catalog, options.compare_contents),
+                        target.is_directory,
+                    )
+                }) {
+                    jobs.push(
+                        CopyJob::from_metadata(src, dest, meta)
+                            .map_err(|e| format!("{}: {e}", src.display()))?,
+                    );
                 } else {
-                    result.files_skipped += 1;
+                    stats.skipped += 1;
                 }
-                if result.files_checked.is_multiple_of(50) {
+                if stats.checked.is_multiple_of(50) {
                     on_step(
                         "差分検査中...",
-                        result.files_checked,
-                        result.files_skipped,
-                        result.source_files_copied,
-                        result.bytes_transferred,
+                        stats.checked,
+                        stats.skipped,
+                        stats.copied,
+                        stats.bytes,
                     );
                 }
             }
             Ok(false)
-        })
-        .map(|_| ())
+        });
+        copy_metrics.discovery = start.elapsed().saturating_sub(copy_metrics.comparison);
+        let outcome = visit.and_then(|_| {
+            copy_additive(
+                source,
+                &dest_root,
+                jobs,
+                options.catalog,
+                &mut stats,
+                &mut copy_metrics,
+                |stats| {
+                    on_step(
+                        "差分ファイルを保存中...",
+                        stats.checked,
+                        stats.skipped,
+                        stats.copied,
+                        stats.bytes,
+                    );
+                },
+            )
+        });
+        result.files_checked = stats.checked;
+        result.files_skipped = stats.skipped;
+        result.source_files_copied = stats.copied;
+        result.bytes_transferred = stats.bytes;
+        outcome
     };
 
     match outcome {
         Ok(_) => {
+            if common_folder && (created_directory || result.source_files_copied > 0) {
+                if let Some((pair, cache)) = journal.as_ref().zip(options.journal) {
+                    pair.confirm_publication(
+                        cache,
+                        &dest_root,
+                        target.sync_deletions,
+                        result.files_checked,
+                    );
+                }
+            }
             result.success = true;
             result.skipped = !created_directory && result.source_files_copied == 0;
             if result.message.is_empty() {
@@ -2121,7 +2286,7 @@ where
     };
     let logs = Path::new(logs_root).join("Logs");
     let log_line = format!(
-        "[{}] Target: {}, Type: CustomTarget, Category: {}, Status: {}, Checked: {}, Skipped: {}, Copied: {}, Bytes: {}, Message: {}\n",
+        "[{}] Target: {}, Type: CustomTarget, Category: {}, Status: {}, Checked: {}, Skipped: {}, Copied: {}, Bytes: {}, Message: {}{copy_metrics}\n",
         result.timestamp, target.name, target.category, status.to_uppercase(), result.files_checked,
         result.files_skipped, result.source_files_copied, result.bytes_transferred, result.message);
     let _ = fs::create_dir_all(&logs)
@@ -2895,8 +3060,9 @@ mod tests {
             "",
             BackupOptions::default(),
             &|_| panic!("already confirmed"),
-            |_, checked, _, copied, _| {
-                if checked == 50 && copied == 50 {
+            |step, checked, _, copied, _| {
+                if step == sync::RECHECKING && checked == 50 {
+                    assert_eq!(copied, 0);
                     fs::write(dest.join("another-writer"), b"preserve").unwrap();
                 }
             },
@@ -3010,6 +3176,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let walks = AtomicUsize::new(0);
         let outcome = FolderSync {
+            new_only: false,
             name: &target.name,
             source: &source,
             destination: &destination,
@@ -3027,12 +3194,48 @@ mod tests {
                 walks.fetch_add(1, Ordering::Relaxed);
                 custom_tree(&target, &destination, &[])
             },
-            |_| {},
+            &mut CopyMetrics::default(),
+            |_, _| {},
         )
         .unwrap();
         assert_eq!(walks.load(Ordering::Relaxed), 1);
         assert_eq!(outcome.stats.skipped, 1);
         assert!(!outcome.changed);
+    }
+
+    #[test]
+    fn many_small_files_are_saved_at_their_original_relative_paths() {
+        let source = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..128)
+            .map(|i| (PathBuf::from(format!("{}/{i}.txt", i % 8)), i.to_string()))
+            .collect();
+        for (path, content) in &files {
+            let source_file = source.path().join(path);
+            fs::create_dir_all(source_file.parent().unwrap()).unwrap();
+            fs::write(source_file, content).unwrap();
+        }
+
+        for sync_deletions in [false, true] {
+            let backup = tempfile::tempdir().unwrap();
+            let base = backup.path().to_str().unwrap();
+            let mut target = custom_folder(source.path());
+            target.sync_deletions = sync_deletions;
+            let result = perform_backup_custom_target_with_progress(
+                &mut target,
+                base,
+                &[],
+                |_, _, _, _, _| {},
+            );
+            assert!(result.success, "{}", result.message);
+            assert_eq!(result.source_files_copied, files.len());
+            let destination = resolve_custom_target_dest_root(&target, base).unwrap();
+            for (path, content) in &files {
+                assert_eq!(
+                    &fs::read_to_string(destination.join(path)).unwrap(),
+                    content
+                );
+            }
+        }
     }
 
     #[test]

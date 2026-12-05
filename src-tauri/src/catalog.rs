@@ -51,6 +51,12 @@ fn path_is_ancestor_or_eq(ancestor: &Path, target: &Path) -> bool {
     target.ancestors().any(|p| path_eq(p, ancestor))
 }
 
+fn payload_key(key: &str) -> bool {
+    key.split_once('/').is_some_and(|(top, _)| {
+        top.eq_ignore_ascii_case("Files") || top.eq_ignore_ascii_case("Repositories")
+    })
+}
+
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Stamp {
     size: u64,
@@ -159,6 +165,17 @@ impl Catalog {
         self.relative_key(&path)
     }
 
+    /// Limit folder-level optimizations to payloads under the locked common root.
+    pub fn manages_folder(&self, path: &Path) -> bool {
+        let Ok(path) = crate::backup::resolved_path(path) else {
+            return false;
+        };
+        let Some(key) = self.relative_key(&path) else {
+            return false;
+        };
+        payload_key(&key)
+    }
+
     fn relative_key(&self, path: &Path) -> Option<String> {
         let rel = path.strip_prefix(&self.root).ok()?;
         let first = rel.components().next()?.as_os_str();
@@ -235,6 +252,25 @@ impl Catalog {
         let Some(key) = self.relative_key(&resolved) else {
             return Ok(());
         };
+        self.invalidate(key, subtree)
+    }
+
+    // The caller resolved the parent under the common-root write lock. A regular
+    // leaf in a payload directory cannot redirect the write to an app control file.
+    pub fn before_file_in_resolved_parent(&self, dest: &Path) -> io::Result<()> {
+        if let Some(key) = self.relative_key(dest).filter(|k| payload_key(k)) {
+            let ordinary = match fs::symlink_metadata(dest) {
+                Ok(meta) => meta.is_file() && !crate::sync::is_link(&meta),
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            };
+            if ordinary {
+                return self.invalidate(key, false);
+            }
+        }
+        self.before_write(dest, false)
+    }
+
+    fn invalidate(&self, key: String, subtree: bool) -> io::Result<()> {
         let mut records = self.records.borrow_mut();
         // Descendants are contiguous in the ordered map. Siblings such as
         // "docs-old" must survive invalidation of "docs".
@@ -267,20 +303,21 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn copied(&self, source: &Path, dest: &Path) -> io::Result<()> {
+    pub fn copied(&self, source_mtime: std::time::SystemTime, dest: &Path) -> io::Result<()> {
+        let source_time = FileTime::from_system_time(source_mtime);
+        // The job verified this source timestamp while staging. Precise timestamps
+        // need no digest, so avoid resolving the path and opening the installed file.
+        if source_time.nanoseconds() != 0
+            && fs::metadata(dest)
+                .is_ok_and(|m| FileTime::from_last_modification_time(&m) == source_time)
+        {
+            return Ok(());
+        }
         let Some(key) = self.key(dest) else {
             return Ok(());
         };
         let file = File::open(dest)?;
         let meta = file.metadata()?;
-        let time = FileTime::from_last_modification_time(&meta);
-        // These copies already qualify for the ordinary subsecond timestamp
-        // fast path. Building a digest would add an unnecessary destination read.
-        if time.nanoseconds() != 0
-            && fs::metadata(source).is_ok_and(|m| FileTime::from_last_modification_time(&m) == time)
-        {
-            return Ok(());
-        }
         let Some(stamp) = Stamp::from_metadata(&file, &meta) else {
             return Ok(());
         };

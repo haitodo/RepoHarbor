@@ -244,49 +244,123 @@ fn time_rclone(source: &Path, dest: &Path, port: u16) -> Duration {
 }
 
 #[test]
-#[ignore = "local backup workload timing, optionally compared with rclone"]
+#[ignore = "release benchmark: use REPOHARBOR_BENCH_CASE and REPOHARBOR_BENCH_MODE to select the workload"]
 fn time_folder_sync_workloads() {
-    const COUNT: usize = 4096;
-    const CHANGED: usize = 41;
-    let rclone_port = std::env::var("REPOHARBOR_BENCH_RCLONE_PORT")
-        .ok()
-        .map(|v| v.parse::<u16>().unwrap());
-    let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("source");
-    let path = |i: usize| PathBuf::from(format!("{:02}/{i:04}.bin", i % 64));
-    let original = vec![0x5a; 16 * 1024];
-    let changed = vec![0xa5; original.len()];
-    let mtime = |seconds| FileTime::from_unix_time(seconds, 123_456_700);
-    for i in 0..COUNT {
-        let file = source.join(path(i));
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        fs::write(&file, &original).unwrap();
-        set_file_mtime(&file, mtime(1_700_000_000)).unwrap();
+    time_backup_workload();
+}
+
+#[test]
+#[ignore = "release benchmark: set REPOHARBOR_BENCH_WORKERS and REPOHARBOR_BENCH_BACKEND"]
+fn time_copy_backend_workload() {
+    use crate::copy_engine::{Backend, CopySettings, TEST_SETTINGS};
+    let workers =
+        std::env::var("REPOHARBOR_BENCH_WORKERS").map_or(4, |value| value.parse().unwrap());
+    assert!(matches!(workers, 1 | 2 | 4 | 8 | 16));
+    let name = std::env::var("REPOHARBOR_BENCH_BACKEND").unwrap_or_else(|_| "std".into());
+    let backend = match name.as_str() {
+        "std" => Backend::Standard,
+        #[cfg(windows)]
+        "copyfile2" => Backend::CopyFile2,
+        #[cfg(windows)]
+        "copyfileex" => Backend::CopyFileEx,
+        #[cfg(windows)]
+        "unbuffered" => Backend::CopyFileExUnbuffered,
+        _ => panic!("unknown copy backend: {name}"),
+    };
+    eprintln!("workers={workers} backend={backend:?}");
+    TEST_SETTINGS.set(Some(CopySettings {
+        workers,
+        backend,
+        order: Default::default(),
+    }));
+    time_backup_workload();
+    TEST_SETTINGS.set(None);
+}
+
+fn benchmark_temp(variable: &str) -> tempfile::TempDir {
+    match std::env::var_os(variable) {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
     }
-    for trial in 0..3 {
-        let trial_dir = tempfile::tempdir_in(temp.path()).unwrap();
-        let base = trial_dir.path().to_str().unwrap();
-        let mut target = custom_folder(&source);
-        target.sync_deletions = true;
-        let destination = resolve_custom_target_dest_root(&target, base).unwrap();
-        let reference = trial_dir.path().join("rclone");
-        for (stage, copies) in [
-            ("initial", COUNT),
-            ("incremental", CHANGED),
-            ("unchanged", 0),
-        ] {
-            if stage == "incremental" {
-                for i in 0..CHANGED {
-                    let file = source.join(path(i));
-                    fs::write(&file, &changed).unwrap();
-                    set_file_mtime(&file, mtime(1_700_000_010)).unwrap();
-                }
+}
+
+#[test]
+#[ignore = "release benchmark for all staging orders on the same small-file backup workload"]
+fn time_small_file_orders() {
+    use crate::copy_engine::{Backend, CopySettings, StageOrder, TEST_SETTINGS};
+    use std::collections::BTreeMap;
+
+    // Use the same fixture, storage and settings as the medium backup workload.
+    const COUNT: usize = 4096;
+    const SIZE: usize = 16 * 1024;
+    const UPDATED: usize = COUNT.div_ceil(100);
+    const TRIALS: usize = 6;
+    let workers = std::env::var("REPOHARBOR_BENCH_WORKERS")
+        .map_or(8, |value| value.parse::<usize>().unwrap());
+    assert!(matches!(workers, 2 | 4 | 8 | 16));
+    let mode = std::env::var("REPOHARBOR_BENCH_MODE").ok();
+    assert!(matches!(mode.as_deref(), None | Some("additive" | "sync")));
+    let source_root = benchmark_temp("REPOHARBOR_BENCH_SOURCE_DIR");
+    let destination_root = benchmark_temp("REPOHARBOR_BENCH_DEST_DIR");
+    let source = source_root.path().join("source");
+    let files: Vec<_> = (0..COUNT)
+        .map(|i| PathBuf::from(format!("{:02}/{i:05}.bin", i % 64)))
+        .collect();
+    let original = vec![0x5a; SIZE];
+    let updated = vec![0xa5; SIZE];
+    let original_time = FileTime::from_unix_time(1_700_000_000, 123_456_700);
+    let updated_time = FileTime::from_unix_time(1_700_000_010, 123_456_700);
+    let write = |paths: &[PathBuf], data: &[u8], mtime| {
+        for path in paths {
+            let file = source.join(path);
+            fs::write(&file, data).unwrap();
+            set_file_mtime(file, mtime).unwrap();
+        }
+    };
+    for folder in 0..64 {
+        fs::create_dir_all(source.join(format!("{folder:02}"))).unwrap();
+    }
+    write(&files, &original, original_time);
+    eprintln!(
+        "{COUNT} x {SIZE} bytes, 64 folders, {workers} workers, std, warmup=1, samples={}; source={}, destination={}",
+        TRIALS - 1, source.display(), destination_root.path().display()
+    );
+
+    for (name, sync) in [("additive", false), ("sync", true)] {
+        if mode.as_deref().is_some_and(|mode| mode != name) {
+            continue;
+        }
+        let mut samples = BTreeMap::<_, Vec<Duration>>::new();
+        for trial in 0..TRIALS {
+            let mut orders = [
+                StageOrder::Input,
+                StageOrder::ByFolder,
+                StageOrder::RoundRobin,
+            ];
+            let order_count = orders.len();
+            orders.rotate_left(trial % order_count);
+            if trial >= order_count {
+                orders.reverse();
             }
-            for reference_run in [trial % 2 == 1, trial % 2 == 0] {
-                let (engine, output, time) = if reference_run {
-                    let Some(port) = rclone_port else { continue };
-                    ("rclone", &reference, time_rclone(&source, &reference, port))
-                } else {
+            for order in orders {
+                TEST_SETTINGS.set(Some(CopySettings {
+                    workers,
+                    backend: Backend::Standard,
+                    order,
+                }));
+                let trial_dir = tempfile::tempdir_in(destination_root.path()).unwrap();
+                let base = trial_dir.path().to_str().unwrap();
+                let mut target = custom_folder(&source);
+                target.sync_deletions = sync;
+                let destination = resolve_custom_target_dest_root(&target, base).unwrap();
+                for (phase, copies) in [
+                    ("initial", COUNT),
+                    ("incremental", UPDATED),
+                    ("unchanged", 0),
+                ] {
+                    if phase == "incremental" {
+                        write(&files[..UPDATED], &updated, updated_time);
+                    }
                     let start = Instant::now();
                     let result = perform_backup_custom_target_with_progress(
                         &mut target,
@@ -297,27 +371,240 @@ fn time_folder_sync_workloads() {
                     let elapsed = start.elapsed();
                     assert!(result.success, "{}", result.message);
                     assert_eq!(result.source_files_copied, copies);
+                    assert_eq!(result.bytes_transferred, (copies * SIZE) as u64);
+                    eprintln!(
+                        "{name} {order:?} trial={trial} {phase} {:.3} ms",
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                    if trial > 0 {
+                        samples.entry((order, phase)).or_default().push(elapsed);
+                    }
+                }
+                // Check every path and timestamp once per strategy outside the timed runs.
+                if trial == 0 {
+                    for (i, path) in files.iter().enumerate() {
+                        let (bytes, time) = if i < UPDATED {
+                            (&updated, updated_time)
+                        } else {
+                            (&original, original_time)
+                        };
+                        let saved = destination.join(path);
+                        assert_eq!(&fs::read(&saved).unwrap(), bytes, "{}", path.display());
+                        assert_eq!(
+                            FileTime::from_last_modification_time(&fs::metadata(saved).unwrap()),
+                            time,
+                            "{}",
+                            path.display()
+                        );
+                    }
+                }
+                write(&files[..UPDATED], &original, original_time);
+                TEST_SETTINGS.set(None);
+            }
+        }
+        for ((order, phase), mut times) in samples {
+            times.sort_unstable();
+            let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+            eprintln!(
+                "{name} {order:?} {phase}: median={:.3} ms range={:.3}–{:.3} ms",
+                ms(times[times.len() / 2]),
+                ms(times[0]),
+                ms(times[times.len() - 1])
+            );
+        }
+    }
+}
+
+fn time_backup_workload() {
+    use std::io::{Read, Write};
+
+    let case = std::env::var("REPOHARBOR_BENCH_CASE").unwrap_or_else(|_| "medium".into());
+    let (count, size): (usize, u64) = match case.as_str() {
+        "small" | "flat" => (10_000, 4 * 1024),
+        "medium" | "mixed" => (4096, 16 * 1024),
+        "large" => {
+            let gib: u64 = std::env::var("REPOHARBOR_BENCH_LARGE_GIB")
+                .map_or(1, |value| value.parse().unwrap());
+            assert!((1..=10).contains(&gib));
+            (3, gib * 1024 * 1024 * 1024)
+        }
+        _ => panic!("unknown benchmark workload: {case}"),
+    };
+    let mode = std::env::var("REPOHARBOR_BENCH_MODE").unwrap_or_else(|_| "sync".into());
+    assert!(matches!(mode.as_str(), "additive" | "sync"));
+    let managed = std::env::var_os("REPOHARBOR_BENCH_MANAGED").is_some();
+    let journaled = std::env::var_os("REPOHARBOR_BENCH_JOURNAL").is_some();
+    let changed = count.div_ceil(100);
+    let rclone_port = std::env::var("REPOHARBOR_BENCH_RCLONE_PORT")
+        .ok()
+        .map(|v| v.parse::<u16>().unwrap());
+    assert!(rclone_port.is_none() || mode == "sync");
+    let source_root = benchmark_temp("REPOHARBOR_BENCH_SOURCE_DIR");
+    let destination_root = benchmark_temp("REPOHARBOR_BENCH_DEST_DIR");
+    let source = source_root.path().join("source");
+    let files: Vec<_> = (0..count)
+        .map(|i| {
+            let path = match case.as_str() {
+                "flat" | "large" => format!("{i:05}.bin"),
+                "mixed" => format!("{:02}/a/b/c/{i:05}.bin", i % 64),
+                _ => format!("{:02}/{i:05}.bin", i % 64),
+            };
+            let size = if case == "mixed" && i % 50 == 0 {
+                1024 * 1024
+            } else {
+                size
+            };
+            (PathBuf::from(path), size)
+        })
+        .collect();
+    let original = vec![0x5a; 1024 * 1024];
+    let updated = vec![0xa5; original.len()];
+    let mut buffer = vec![0; original.len()];
+    let mtime = |seconds| FileTime::from_unix_time(seconds, 123_456_700);
+    let write_file = |file: &Path, size: u64, data: &[u8], time| {
+        let mut out = fs::File::create(file).unwrap();
+        let mut remaining = size;
+        while remaining > 0 {
+            let chunk = remaining.min(data.len() as u64);
+            out.write_all(&data[..chunk as usize]).unwrap();
+            remaining -= chunk;
+        }
+        drop(out);
+        set_file_mtime(file, time).unwrap();
+    };
+    eprintln!(
+        "{mode} {case}: source={}, destination={}, warmup=1, samples=5, managed={managed}, journal={journaled}, rclone={}",
+        source.display(), destination_root.path().display(), rclone_port.is_some()
+    );
+    for (path, size) in &files {
+        let file = source.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        write_file(&file, *size, &original, mtime(1_700_000_000));
+    }
+    let mut samples = std::collections::BTreeMap::<_, Vec<Duration>>::new();
+    for trial in 0..6 {
+        let trial_dir = tempfile::tempdir_in(destination_root.path()).unwrap();
+        let base = trial_dir.path().to_str().unwrap();
+        let mut target = custom_folder(&source);
+        target.sync_deletions = mode == "sync";
+        let cache_dir = trial_dir.path().join("bench-journal");
+        let mut cache = journaled.then(|| crate::journal::Cache::new(cache_dir.clone()));
+        let destination = resolve_custom_target_dest_root(&target, base).unwrap();
+        let reference = trial_dir.path().join("rclone");
+        for (stage, copies) in [
+            ("initial", count),
+            ("incremental", changed),
+            ("unchanged", 0),
+            ("reopened", 0),
+        ] {
+            if stage == "incremental" {
+                for (path, size) in &files[..changed] {
+                    write_file(&source.join(path), *size, &updated, mtime(1_700_000_010));
+                }
+            }
+            if stage == "reopened" {
+                target = serde_json::from_slice(&serde_json::to_vec(&target).unwrap()).unwrap();
+                cache = journaled.then(|| crate::journal::Cache::new(cache_dir.clone()));
+            }
+            for reference_run in [trial % 2 == 1, trial % 2 == 0] {
+                let (engine, output, time) = if reference_run {
+                    let Some(port) = rclone_port else { continue };
+                    ("rclone", &reference, time_rclone(&source, &reference, port))
+                } else {
+                    let start = Instant::now();
+                    let catalog =
+                        managed.then(|| crate::catalog::Catalog::open(trial_dir.path()).unwrap());
+                    let result = backup_custom_target(
+                        &mut target,
+                        base,
+                        BackupOptions {
+                            catalog: catalog.as_ref(),
+                            journal: cache.as_ref(),
+                            ..Default::default()
+                        },
+                        &|_| Ok(()),
+                        |_, _, _, _, _| {},
+                    );
+                    let commit = Instant::now();
+                    if let Some(catalog) = catalog {
+                        catalog.commit().unwrap();
+                    }
+                    let commit_time = commit.elapsed();
+                    let elapsed = start.elapsed();
+                    assert!(result.success, "{}", result.message);
+                    assert_eq!(result.source_files_copied, copies);
+                    assert_eq!(
+                        result.bytes_transferred,
+                        files[..copies].iter().map(|(_, size)| size).sum::<u64>()
+                    );
+                    if let Some(metrics) = fs::read_dir(trial_dir.path().join("Logs"))
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .filter_map(|log| fs::read_to_string(log.path()).ok())
+                        .find_map(|log| {
+                            log.lines()
+                                .last()
+                                .and_then(|last| last.split_once(", CopyWorkers: "))
+                                .map(|(_, metrics)| metrics.to_owned())
+                        })
+                    {
+                        eprintln!(
+                            "trial={trial} {stage} workers={metrics}, CatalogCommitMs: {:.3}",
+                            commit_time.as_secs_f64() * 1000.0
+                        );
+                    }
                     ("RepoHarbor", &destination, elapsed)
                 };
+                let bytes = files[..copies].iter().map(|(_, size)| size).sum::<u64>();
                 eprintln!(
-                    "{engine} trial={} {stage} {:.3} ms",
-                    trial + 1,
-                    time.as_secs_f64() * 1000.0
+                    "{engine} trial={trial} {stage} {:.3} ms, {:.0} files/s, {:.1} MiB/s",
+                    time.as_secs_f64() * 1000.0,
+                    copies as f64 / time.as_secs_f64(),
+                    bytes as f64 / (1024.0 * 1024.0 * time.as_secs_f64())
                 );
-                for i in 0..COUNT {
-                    let expected = if stage != "initial" && i < CHANGED {
-                        &changed
+                if trial > 0 {
+                    samples.entry((engine, stage)).or_default().push(time);
+                }
+                // Validate every file after the two writing phases. The other
+                // phases assert zero copies and use the same verified fixture.
+                if copies == 0 {
+                    continue;
+                }
+                for (i, (path, size)) in files.iter().enumerate() {
+                    let expected = if stage != "initial" && i < changed {
+                        &updated
                     } else {
                         &original
                     };
-                    assert_eq!(fs::read(output.join(path(i))).unwrap(), *expected);
+                    let mut saved = fs::File::open(output.join(path)).unwrap();
+                    assert_eq!(saved.metadata().unwrap().len(), *size);
+                    let mut remaining = *size;
+                    while remaining > 0 {
+                        let chunk = remaining.min(buffer.len() as u64);
+                        saved.read_exact(&mut buffer[..chunk as usize]).unwrap();
+                        assert_eq!(
+                            &buffer[..chunk as usize],
+                            &expected[..chunk as usize],
+                            "{}",
+                            path.display()
+                        );
+                        remaining -= chunk;
+                    }
                 }
             }
         }
-        for i in 0..CHANGED {
-            let file = source.join(path(i));
-            fs::write(&file, &original).unwrap();
-            set_file_mtime(&file, mtime(1_700_000_000)).unwrap();
+        for (path, size) in &files[..changed] {
+            write_file(&source.join(path), *size, &original, mtime(1_700_000_000));
         }
+    }
+    for ((engine, stage), mut times) in samples {
+        times.sort_unstable();
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        eprintln!(
+            "{engine} {stage}: median={:.3} ms range={:.3}–{:.3} ms",
+            ms(times[times.len() / 2]),
+            ms(times[0]),
+            ms(times[times.len() - 1])
+        );
     }
 }

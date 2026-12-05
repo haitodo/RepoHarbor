@@ -1,8 +1,9 @@
 use crate::backup::{
-    copy_to_staging, install_temp_file, resolved_path, timestamps_need_copy, ContentCheck,
-    CopyStats,
+    install_temp_file, resolved_path, timestamps_need_copy, ContentCheck, CopyStats,
 };
-use rayon::prelude::*;
+use crate::copy_engine::{
+    destination_key, publish_new, stage_jobs, timed, Backend, CopyJob, CopyMetrics, CopySettings,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,6 +24,9 @@ pub struct SyncPreview {
 pub type ConfirmSync<'a> = dyn Fn(SyncPreview) -> Result<(), String> + 'a;
 
 pub const CANCELLED: &str = "同期をキャンセルしました。";
+const COMPARING: &str = "差分検査中...";
+pub(crate) const RECHECKING: &str = "保存先を再確認中...";
+const PUBLISHING: &str = "差分ファイルを保存中...";
 
 #[derive(PartialEq, Eq)]
 pub enum Entry {
@@ -163,14 +167,6 @@ fn same_kind(a: &Entry, b: &Entry) -> bool {
     )
 }
 
-fn path_key(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(path.to_string_lossy().to_lowercase())
-    } else {
-        path.to_owned()
-    }
-}
-
 pub fn has_changes(
     tree: &Tree,
     source: &Path,
@@ -243,6 +239,9 @@ pub fn retirement_folder(destination: &Path) -> Result<tempfile::TempDir, String
 }
 
 pub struct FolderSync<'a> {
+    /// Additive backups may publish an entire new tree, but must never reconcile
+    /// with or retire anything in a directory that appeared after planning.
+    pub new_only: bool,
     pub catalog: Option<&'a crate::catalog::Catalog>,
     pub name: &'a str,
     pub source: &'a Path,
@@ -266,19 +265,38 @@ pub struct SyncOutcome {
 
 struct PendingCopy<'a> {
     path: &'a Path,
-    source: PathBuf,
     staged: PathBuf,
-    destination: PathBuf,
+    job: CopyJob,
+}
+
+struct StagingDir(Option<tempfile::TempDir>);
+
+impl StagingDir {
+    fn path(&self) -> &Path {
+        self.0.as_ref().unwrap().path()
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let staging = self.0.take().unwrap();
+        let path = staging.path().to_owned();
+        if staging.close().is_err() {
+            // Copying preserves the source's read-only attributes on Windows.
+            let _ = crate::backup::remove_dir_all_safely(&path);
+        }
+    }
 }
 
 impl PendingCopy<'_> {
-    fn stage(&self) -> Result<u64, String> {
+    fn stage(&self, backend: Backend) -> Result<(), String> {
         // Two names can alias on the destination filesystem. Reserve the name
         // before copying so independent workers never write to the same file.
         fs::File::create_new(&self.staged)
             .map_err(|e| format!("{}: {e}", self.staged.display()))?;
-        copy_to_staging(&self.source, &self.staged)
-            .map_err(|e| format!("{}: {e}", self.source.display()))
+        self.job
+            .stage(&self.staged, backend)
+            .map_err(|e| format!("{}: {e}", self.job.source.display()))
     }
 }
 
@@ -307,12 +325,15 @@ impl FolderSync<'_> {
     pub fn run(
         &self,
         read_source: impl Fn() -> Result<Tree, String> + Sync,
-        mut report: impl FnMut(&CopyStats),
+        metrics: &mut CopyMetrics,
+        mut report: impl FnMut(&str, &CopyStats),
     ) -> Result<SyncOutcome, String> {
         let scope = folder_scope(self.source, self.destination, self.revision)?;
-        let retired_parent = retirement_parent(self.destination)?;
-        crate::backup::check_separate_directories(self.source, &retired_parent)
-            .map_err(|e| e.to_string())?;
+        if !self.new_only {
+            let retired_parent = retirement_parent(self.destination)?;
+            crate::backup::check_separate_directories(self.source, &retired_parent)
+                .map_err(|e| e.to_string())?;
+        }
         if self.destination.ancestors().any(|path| {
             path.file_name()
                 .is_some_and(|name| name.eq_ignore_ascii_case(RETIRED_FOLDER))
@@ -321,7 +342,10 @@ impl FolderSync<'_> {
         }
         let destination = self.destination;
         let existed = check_directory(self.destination)?;
-        let needs_confirmation = self.previous_scope != Some(scope.as_str());
+        if self.new_only && existed {
+            return Err("新規バックアップ先がすでに存在します。再実行してください。".into());
+        }
+        let needs_confirmation = !self.new_only && self.previous_scope != Some(scope.as_str());
         let journal = self.journal.filter(|_| !self.compare_contents);
         if journal.is_some() {
             crate::backup::check_separate_directories(self.source, self.destination)
@@ -334,7 +358,7 @@ impl FolderSync<'_> {
                     skipped: count,
                     ..Default::default()
                 };
-                report(&stats);
+                report(COMPARING, &stats);
                 return Ok(SyncOutcome {
                     scope,
                     stats,
@@ -344,24 +368,28 @@ impl FolderSync<'_> {
                 });
             }
         }
-        let (original, disk) = rayon::join(
-            || {
-                journal.and_then(|p| p.source.as_ref()).map_or_else(
-                    || read_source().map(std::sync::Arc::new),
-                    |v| Ok(v.tree.clone()),
-                )
-            },
-            || {
-                journal.and_then(|p| p.destination.as_ref()).map_or_else(
-                    || destination_tree(destination).map(std::sync::Arc::new),
-                    |v| Ok(v.tree.clone()),
-                )
-            },
-        );
+        let (original, disk) = timed(&mut metrics.discovery, || {
+            rayon::join(
+                || {
+                    journal.and_then(|p| p.source.as_ref()).map_or_else(
+                        || read_source().map(std::sync::Arc::new),
+                        |v| Ok(v.tree.clone()),
+                    )
+                },
+                || {
+                    journal.and_then(|p| p.destination.as_ref()).map_or_else(
+                        || destination_tree(destination).map(std::sync::Arc::new),
+                        |v| Ok(v.tree.clone()),
+                    )
+                },
+            )
+        });
         let original = original?;
         let disk = disk?;
-        let original_paths: HashMap<_, _> =
-            original.keys().map(|path| (path_key(path), path)).collect();
+        let original_paths: HashMap<_, _> = original
+            .keys()
+            .map(|path| (destination_key(path), path))
+            .collect();
         if original_paths.len() != original.len() {
             return Err("同期先で同じ名前になる項目がコピー元にあります。".into());
         }
@@ -377,7 +405,7 @@ impl FolderSync<'_> {
                     skipped: count,
                     ..Default::default()
                 };
-                report(&stats);
+                report(COMPARING, &stats);
                 return Ok(SyncOutcome {
                     scope,
                     stats,
@@ -426,7 +454,7 @@ impl FolderSync<'_> {
         let mut replacements = BTreeMap::<&Path, &Path>::new();
         let mut extras = Vec::new();
         for path in &retired {
-            if let Some(source_path) = original_paths.get(&path_key(path)) {
+            if let Some(source_path) = original_paths.get(&destination_key(path)) {
                 replacements.insert(source_path.as_path(), path.as_path());
             } else {
                 extras.push(path);
@@ -452,27 +480,36 @@ impl FolderSync<'_> {
             }
             let source = self.source.join(path);
             let destination = self.destination.join(path);
+            let saved = disk.get(path);
+            let verified = self.managed_destination
+                && !needs_confirmation
+                && !self.verify_matching
+                && saved == Some(wanted)
+                && journal.is_some_and(|p| p.verified_entry(path));
             let needs_copy = *wanted == Entry::Directory
-                || wanted.needs_copy(
-                    disk.get(path),
-                    &source,
-                    &destination,
-                    self.compare_contents
-                        || self.verify_matching
-                        || needs_confirmation
-                        || journal.is_some_and(|p| p.verify(path)),
-                    self.compare_contents,
-                    self.catalog,
-                );
+                || (!verified
+                    && timed(&mut metrics.comparison, || {
+                        wanted.needs_copy(
+                            saved,
+                            &source,
+                            &destination,
+                            self.compare_contents
+                                || self.verify_matching
+                                || needs_confirmation
+                                || journal.is_some_and(|p| p.verify(path)),
+                            self.compare_contents,
+                            self.catalog,
+                        )
+                    }));
             if needs_copy {
                 if staging.is_none() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    staging = Some(
+                    staging = Some(StagingDir(Some(
                         tempfile::Builder::new()
                             .prefix(".repoharbor-sync-")
                             .tempdir_in(parent)
                             .map_err(|e| e.to_string())?,
-                    );
+                    )));
                 }
                 let staged = staging.as_ref().unwrap().path().join("tree").join(path);
                 if *wanted == Entry::Directory {
@@ -484,41 +521,42 @@ impl FolderSync<'_> {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     staged_parents.insert(parent.to_owned());
                 }
-                copies.push(PendingCopy {
-                    path,
-                    source,
-                    staged,
-                    destination,
-                });
+                if let Entry::File { size, modified, .. } = wanted {
+                    copies.push(PendingCopy {
+                        path,
+                        staged,
+                        job: CopyJob::new(source, destination, *size, *modified),
+                    });
+                }
             } else {
                 stats.skipped += 1;
             }
             stats.checked += 1;
             if stats.checked.is_multiple_of(50) {
-                report(&stats);
+                report(COMPARING, &stats);
             }
         }
-        // Limit concurrent I/O to four streams, independently of the CPU count.
-        for batch in copies.chunks(64) {
-            let chunk_size = batch.len().div_ceil(4);
-            stats.bytes += batch
-                .par_chunks(chunk_size)
-                .map(|chunk| {
-                    chunk
-                        .iter()
-                        .map(PendingCopy::stage)
-                        .sum::<Result<u64, String>>()
-                })
-                .sum::<Result<u64, String>>()?;
-            stats.copied += batch.len();
-            report(&stats);
+        if let Some(staging) = &staging {
+            report("差分ファイルを一時領域にコピー中...", &stats);
+            let settings = CopySettings::for_paths(self.source, staging.path(), copies.len());
+            metrics.workers = settings.workers;
+            let order = settings.small_file_order(copies.iter().map(|copy| &copy.job));
+            timed(&mut metrics.staging, || {
+                stage_jobs(
+                    &copies,
+                    settings.workers,
+                    order,
+                    |copy| copy.job.parent(),
+                    |copy| copy.stage(settings.backend),
+                )
+            })?;
         }
         // With nothing to apply there is no write or retirement to protect with a second walk.
         if !changed && copies.is_empty() && !needs_confirmation {
             if let Some(pair) = journal {
                 pair.confirm(stats.checked);
             }
-            report(&stats);
+            report(COMPARING, &stats);
             return Ok(SyncOutcome {
                 scope,
                 stats,
@@ -528,14 +566,17 @@ impl FolderSync<'_> {
             });
         }
         // Writes to the common destination hold the app's destination lock.
+        report(RECHECKING, &stats);
         let recheck_destination =
             !self.managed_destination || needs_confirmation || self.compare_contents;
-        let (current_source, current_disk) = if recheck_destination {
-            let (source, disk) = rayon::join(&read_source, || destination_tree(destination));
-            (source?, Some(disk?))
-        } else {
-            (read_source()?, None)
-        };
+        let (current_source, current_disk) = timed(&mut metrics.recheck, || {
+            if recheck_destination {
+                let (source, disk) = rayon::join(&read_source, || destination_tree(destination));
+                Ok::<_, String>((source?, Some(disk?)))
+            } else {
+                Ok((read_source()?, None))
+            }
+        })?;
         if current_source != *original
             || current_disk.is_some_and(|tree| tree != *disk)
             || folder_scope(self.source, self.destination, self.revision)? != scope
@@ -543,16 +584,28 @@ impl FolderSync<'_> {
         {
             return Err("確認後にコピー元または保存先が変わりました。再実行してください。".into());
         }
-        if let Some(catalog) = self.catalog {
+        timed(&mut metrics.catalog, || -> Result<(), String> {
+            let Some(catalog) = self.catalog else {
+                return Ok(());
+            };
             if existed {
+                let resolved_payload = self
+                    .managed_destination
+                    .then(|| destination.canonicalize())
+                    .transpose()
+                    .map_err(|e| e.to_string())?;
                 for path in &retired {
                     catalog
                         .before_write(&destination.join(path), true)
                         .map_err(|e| e.to_string())?;
                 }
                 for copy in copies.iter().filter(|copy| !is_replacement(copy.path)) {
-                    catalog
-                        .before_write(&copy.destination, false)
+                    resolved_payload
+                        .as_ref()
+                        .map_or_else(
+                            || catalog.before_write(&copy.job.destination, false),
+                            |root| catalog.before_file_in_resolved_parent(&root.join(copy.path)),
+                        )
                         .map_err(|e| e.to_string())?;
                 }
             } else {
@@ -560,20 +613,27 @@ impl FolderSync<'_> {
                     .before_write(destination, true)
                     .map_err(|e| e.to_string())?;
             }
-        }
-        let record_copies = || {
+            Ok(())
+        })?;
+        let record = |copy: &PendingCopy<'_>, stats: &mut CopyStats, metrics: &mut CopyMetrics| {
+            stats.copied += 1;
+            stats.bytes += copy.job.size();
             if let Some(catalog) = self.catalog {
-                for copy in &copies {
-                    let _ = catalog.copied(&copy.source, &copy.destination);
-                }
+                timed(&mut metrics.catalog, || {
+                    let _ = catalog.copied(copy.job.modified(), &copy.job.destination);
+                });
             }
         };
         if !existed {
             if let Some(ready) = &staging {
-                fs::rename(ready.path().join("tree"), self.destination)
-                    .map_err(|e| format!("{}: {e}", self.destination.display()))?;
-                record_copies();
-                report(&stats);
+                timed(&mut metrics.publication, || {
+                    publish_new(&ready.path().join("tree"), self.destination)
+                })
+                .map_err(|e| format!("{}: {e}", self.destination.display()))?;
+                for copy in &copies {
+                    record(copy, &mut stats, metrics);
+                }
+                report(PUBLISHING, &stats);
                 return Ok(SyncOutcome {
                     scope,
                     stats,
@@ -598,32 +658,55 @@ impl FolderSync<'_> {
         };
         let apply = (|| -> Result<(), String> {
             if !existed {
-                fs::create_dir_all(self.destination).map_err(|e| e.to_string())?;
+                timed(&mut metrics.publication, || {
+                    if self.new_only {
+                        fs::create_dir_all(parent)?;
+                        fs::create_dir(self.destination)
+                    } else {
+                        fs::create_dir_all(self.destination)
+                    }
+                })
+                .map_err(|e| e.to_string())?;
             }
             for (path, kind) in original.iter() {
                 if *kind == Entry::Directory
                     && !retained_directories.contains(path)
                     && !is_replacement(path)
                 {
-                    fs::create_dir_all(self.destination.join(path)).map_err(|e| e.to_string())?;
+                    timed(&mut metrics.publication, || {
+                        fs::create_dir(self.destination.join(path))
+                    })
+                    .map_err(|e| e.to_string())?;
                 }
             }
             for copy in &copies {
                 if !is_replacement(copy.path) {
-                    install_temp_file(&copy.staged, &copy.destination)
-                        .map_err(|e| format!("{}: {e}", copy.destination.display()))?;
+                    timed(&mut metrics.publication, || {
+                        if disk.contains_key(copy.path) {
+                            install_temp_file(&copy.staged, &copy.job.destination)
+                        } else {
+                            publish_new(&copy.staged, &copy.job.destination)
+                        }
+                    })
+                    .map_err(|e| format!("{}: {e}", copy.job.destination.display()))?;
+                    record(copy, &mut stats, metrics);
+                    if stats.copied.is_multiple_of(50) {
+                        report(PUBLISHING, &stats);
+                    }
                 }
             }
-            if !retired.is_empty() && read_source()? != *original {
+            if !retired.is_empty() && timed(&mut metrics.recheck, &read_source)? != *original {
                 return Err("コピー元が変更されたため、退避を中止しました。".into());
             }
             if let Some(staging) = &staging {
                 for (&source_path, &old_path) in &replacements {
-                    let archived = retire(old_path)?;
-                    if let Err(error) = fs::rename(
-                        staging.path().join("tree").join(source_path),
-                        self.destination.join(source_path),
-                    ) {
+                    let archived = timed(&mut metrics.publication, || retire(old_path))?;
+                    if let Err(error) = timed(&mut metrics.publication, || {
+                        publish_new(
+                            &staging.path().join("tree").join(source_path),
+                            &self.destination.join(source_path),
+                        )
+                    }) {
                         let old = self.destination.join(old_path);
                         fs::rename(&archived, &old).map_err(|restore| {
                             format!(
@@ -636,21 +719,28 @@ impl FolderSync<'_> {
                             old.display()
                         ));
                     }
+                    let first = copies.partition_point(|copy| copy.path < source_path);
+                    for copy in copies[first..]
+                        .iter()
+                        .take_while(|copy| copy.path.starts_with(source_path))
+                    {
+                        record(copy, &mut stats, metrics);
+                    }
                 }
             }
             for path in extras {
-                retire(path)?;
+                timed(&mut metrics.publication, || retire(path))?;
             }
             Ok(())
         })();
         if let Err(error) = apply {
+            report(PUBLISHING, &stats);
             return Err(match &retirement_path {
                 Some(path) => format!("{error} 退避先: {}", path.display()),
                 None => error,
             });
         }
-        record_copies();
-        report(&stats);
+        report(PUBLISHING, &stats);
         Ok(SyncOutcome {
             scope,
             changed: changed || stats.copied > 0,

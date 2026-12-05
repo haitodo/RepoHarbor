@@ -30,6 +30,12 @@ pub(super) struct Index {
     view: View,
 }
 
+#[derive(Default)]
+struct Changes {
+    directories: HashSet<PathBuf>,
+    ids: HashSet<u64>,
+}
+
 // A restart only needs membership, the root identity and a continuous USN range.
 // Load names, timestamps and parent relationships on the first relevant change.
 #[derive(Serialize, Deserialize)]
@@ -168,29 +174,31 @@ impl Index {
         })
     }
 
-    fn dirty(&self, volume: &ntfs::Volume) -> io::Result<HashSet<PathBuf>> {
+    fn dirty(&self, volume: &ntfs::Volume) -> io::Result<Changes> {
         if volume.identity != self.disk.identity {
             return Err(invalid());
         }
-        let mut dirs = HashSet::new();
+        let mut changes = Changes::default();
         let mut topology = false;
         volume.replay(self.disk.cursor, |id, parent, _reason| {
             if self.dir_ids.contains_key(&id) {
                 topology = true;
             }
             if let Some(p) = self.dir_ids.get(&parent) {
-                dirs.insert(p.clone());
+                changes.directories.insert(p.clone());
+                changes.ids.insert(id);
             }
             if let Some(links) = self.parents.get(&id) {
+                changes.ids.insert(id);
                 for link in links {
-                    dirs.insert(self.dir_ids[link].clone());
+                    changes.directories.insert(self.dir_ids[link].clone());
                 }
             }
         })?;
         if topology {
             Err(invalid())
         } else {
-            Ok(dirs)
+            Ok(changes)
         }
     }
 
@@ -199,12 +207,13 @@ impl Index {
         volume: &ntfs::Volume,
         policy: &str,
         git_dirs: bool,
+        access: ntfs::FileAccess,
         include: &impl Fn(&Path, bool) -> bool,
     ) -> io::Result<Self> {
         let mut pending = vec![(PathBuf::new(), volume.identity.root)];
         let mut dirs = BTreeMap::new();
         while let Some((path, id)) = pending.pop() {
-            let children = ntfs::children(root, &path, id, include)?;
+            let children = ntfs::children(root, &path, id, access, include)?;
             pending.extend(
                 children
                     .iter()
@@ -231,16 +240,18 @@ impl Index {
         root: &Path,
         volume: &ntfs::Volume,
         git_dirs: bool,
+        access: ntfs::FileAccess,
         include: &impl Fn(&Path, bool) -> bool,
     ) -> io::Result<(Self, bool)> {
         let dirty = self.dirty(volume)?;
         self.disk.cursor = volume.end;
-        if dirty.is_empty() {
+        if dirty.directories.is_empty() {
             return Ok((self, false));
         }
-        for path in &dirty {
+        let mut changed = HashSet::new();
+        for path in &dirty.directories {
             let listing = self.disk.dirs.get_mut(path).ok_or_else(invalid)?;
-            let children = ntfs::children(root, path, listing.id, include)?;
+            let children = ntfs::children(root, path, listing.id, access, include)?;
             let dirs = |children: &[Child]| {
                 children
                     .iter()
@@ -251,11 +262,25 @@ impl Index {
             if dirs(&children) != dirs(&listing.children) {
                 return Err(invalid());
             }
+            // Keep both names of a rename and every in-scope hard link. Also
+            // include metadata differences found by the stable directory read.
+            let mut previous: HashMap<_, _> = listing
+                .children
+                .iter()
+                .map(|c| (c.name.as_str(), c))
+                .collect();
+            for child in &children {
+                let old = previous.remove(child.name.as_str());
+                if dirty.ids.contains(&child.id) || old != Some(child) {
+                    changed.insert(path.join(&child.name));
+                }
+            }
+            changed.extend(previous.into_keys().map(|name| path.join(name)));
             listing.children = children;
         }
         let previous = std::mem::replace(&mut self.disk.token, uuid::Uuid::new_v4().to_string());
         Ok((
-            Self::materialize(self.disk, git_dirs, Some((previous, Arc::new(dirty))))?,
+            Self::materialize(self.disk, git_dirs, Some((previous, Arc::new(changed))))?,
             true,
         ))
     }
@@ -327,6 +352,7 @@ impl Cache {
         key: &str,
         policy: &str,
         git_dirs: bool,
+        access: ntfs::FileAccess,
         include: &impl Fn(&Path, bool) -> bool,
     ) -> Option<View> {
         let volume = ntfs::Volume::open(root).ok()?;
@@ -345,17 +371,17 @@ impl Cache {
         }
         .filter(|index| index.disk.policy == policy);
         let (mut index, rebuilt) =
-            match prev.and_then(|i| i.update(root, &volume, git_dirs, include).ok()) {
+            match prev.and_then(|i| i.update(root, &volume, git_dirs, access, include).ok()) {
                 Some(pair) => pair,
                 None => (
-                    Index::scan(root, &volume, policy, git_dirs, include).ok()?,
+                    Index::scan(root, &volume, policy, git_dirs, access, include).ok()?,
                     true,
                 ),
             };
         if rebuilt {
             // Anchor before enumeration and reject changes that raced any directory read.
             let end = ntfs::Volume::open(root).ok()?;
-            if !index.dirty(&end).ok()?.is_empty() {
+            if !index.dirty(&end).ok()?.directories.is_empty() {
                 return None;
             }
             index.disk.cursor = end.end;

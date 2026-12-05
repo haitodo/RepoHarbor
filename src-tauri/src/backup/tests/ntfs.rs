@@ -214,7 +214,8 @@ fn ntfs_and_catalog_skip_destination_reads_until_strict_mode() {
             fs::write(path, bytes).unwrap();
             set_file_mtime(path, stamp).unwrap();
         };
-        let keep = source.join("keep");
+        fs::create_dir(source.join("unchanged")).unwrap();
+        let keep = source.join("unchanged/keep");
         let edit = source.join("edit");
         write(&keep, b"stay");
         write(&edit, b"one!");
@@ -247,7 +248,19 @@ fn ntfs_and_catalog_skip_destination_reads_until_strict_mode() {
         };
 
         assert_eq!(run(&mut target, false).0, 2);
-        // Initial journal seeding uses the saved catalog without re-reading destination.
+        let saved_count = |target: &CustomBackupTarget| {
+            let restarted = crate::journal::Cache::new(temp.path().join("cache"));
+            custom_journal(
+                target,
+                &dest,
+                BackupOptions {
+                    journal: Some(&restarted),
+                    ..Default::default()
+                },
+            )
+            .and_then(|pair| pair.unchanged())
+        };
+        assert_eq!(saved_count(&target), Some(2));
         assert_eq!(run(&mut target, false), (0, 0));
 
         // Source-side same-size/same-time edit must use the catalog without reading destination,
@@ -255,13 +268,71 @@ fn ntfs_and_catalog_skip_destination_reads_until_strict_mode() {
         write(&edit, b"two!");
         assert_eq!(run(&mut target, false), (1, 0));
         assert_eq!(fs::read(dest.join("edit")).unwrap(), b"two!");
+        assert_eq!(saved_count(&target), Some(2));
         assert_eq!(run(&mut target, false), (0, 0));
 
         // Strict mode bypasses the catalog and repairs destination corruption.
-        write(&dest.join("keep"), b"bad!");
+        write(&dest.join("unchanged/keep"), b"bad!");
         let (copied, dest_reads) = run(&mut target, true);
         assert_eq!(copied, 1);
         assert!(dest_reads >= 1);
-        assert_eq!(fs::read(dest.join("keep")).unwrap(), b"stay");
+        assert_eq!(fs::read(dest.join("unchanged/keep")).unwrap(), b"stay");
+
+        fs::create_dir_all(source.join("new/empty")).unwrap();
+        fs::rename(&edit, source.join("new/renamed")).unwrap();
+        assert_eq!(run(&mut target, false).0, 1);
+        assert!(dest.join("new/empty").is_dir());
+        assert_eq!(fs::read(dest.join("new/renamed")).unwrap(), b"two!");
+        assert_eq!(dest.join("edit").exists(), !mirror);
+    }
+}
+
+#[test]
+#[ignore = "requires a readable, active NTFS journal"]
+fn ntfs_managed_publication_keeps_source_edits_made_after_staging_pending() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let root = temp.path().join("backup");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&root).unwrap();
+    let file = source.join("file");
+    let stamp = FileTime::from_unix_time(1_700_000_000, 0);
+    fs::write(&file, b"one").unwrap();
+    set_file_mtime(&file, stamp).unwrap();
+    let cache_dir = temp.path().join("cache");
+    let mut target = custom_folder(&source);
+    target.sync_deletions = false;
+    let base = root.to_str().unwrap();
+    let dest = resolve_custom_target_dest_root(&target, base).unwrap();
+    let _lock = crate::state::lock_repository_destination(&root).unwrap();
+    let catalog = crate::catalog::Catalog::open(&root).unwrap();
+    for first in [true, false] {
+        let cache = crate::journal::Cache::new(cache_dir.clone());
+        let mut edited = false;
+        let res = backup_custom_target(
+            &mut target,
+            base,
+            BackupOptions {
+                catalog: Some(&catalog),
+                journal: Some(&cache),
+                ..Default::default()
+            },
+            &|_| Ok(()),
+            |_, _, _, copied, _| {
+                if first && copied == 1 && !edited {
+                    fs::write(&file, b"two").unwrap();
+                    set_file_mtime(&file, stamp).unwrap();
+                    edited = true;
+                }
+            },
+        );
+        assert!(res.success, "{}", res.message);
+        assert_eq!(res.source_files_copied, 1);
+        assert_eq!(edited, first);
+        assert_eq!(
+            fs::read(dest.join("file")).unwrap(),
+            if first { b"one" } else { b"two" }
+        );
+        catalog.commit().unwrap();
     }
 }

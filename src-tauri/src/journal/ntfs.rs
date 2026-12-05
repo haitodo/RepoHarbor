@@ -45,6 +45,35 @@ fn id(i: &BY_HANDLE_FILE_INFORMATION) -> u64 {
     (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FileAccess {
+    CheckWriters,
+    PublishedUnderLock,
+}
+
+impl FileAccess {
+    fn metadata(self, path: &Path) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        let mut open = OpenOptions::new();
+        open.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if matches!(self, Self::PublishedUnderLock) {
+            // The app's writers have closed their staging handles. A second
+            // hard link can have a writer outside the locked common root.
+            let attributes = info(&open.access_mode(FILE_READ_ATTRIBUTES).open(path)?)?;
+            if attributes.nNumberOfLinks == 1 {
+                return Ok(attributes);
+            }
+        }
+        // NTFS can coalesce repeated writes until the writer closes. The data
+        // handle excludes writers on sources, external destinations and hard links.
+        info(
+            &open
+                .access_mode(windows_sys::Win32::Foundation::GENERIC_READ)
+                .open(path)?,
+        )
+    }
+}
+
 pub(super) struct Volume {
     handle: File,
     pub identity: Identity,
@@ -235,6 +264,7 @@ pub(super) fn children(
     root: &Path,
     relative: &Path,
     expected: u64,
+    access: FileAccess,
     include: &impl Fn(&Path, bool) -> bool,
 ) -> io::Result<Vec<Child>> {
     let dir = directory(&root.join(relative))?;
@@ -297,18 +327,10 @@ pub(super) fn children(
                 }
                 let child_id =
                     u64::from_le_bytes(bytes(record, offset_of!(FILE_ID_BOTH_DIR_INFO, FileId))?);
-                // NTFS can coalesce repeated writes until the writer closes. Never install
-                // a new baseline across an existing write handle. File-handle metadata
-                // also reflects writes made through a different hard link.
                 let (size, modified) = if is_dir {
                     (0, 0)
                 } else {
-                    let handle = OpenOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(root.join(relative).join(&name))?;
-                    let current = info(&handle)?;
+                    let current = access.metadata(&root.join(relative).join(&name))?;
                     if id(&current) != child_id
                         || current.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
                     {

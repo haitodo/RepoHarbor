@@ -34,7 +34,7 @@ struct Identity {
     journal: u64,
 }
 #[cfg(windows)]
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Child {
     name: String,
     id: u64,
@@ -52,7 +52,7 @@ pub struct Cache {
 pub struct View {
     pub tree: Arc<Tree>,
     token: String,
-    // Relative directories re-enumerated since the preceding version.
+    // Relative entries changed since the preceding version, including all hard links.
     delta: Option<(String, Arc<HashSet<PathBuf>>)>,
 }
 
@@ -70,6 +70,8 @@ pub struct Pair {
     prior: Option<Version>,
     resumed: Option<usize>,
     unstable: bool,
+    #[cfg(windows)]
+    destination_key: String,
 }
 
 impl Pair {
@@ -95,9 +97,9 @@ impl Pair {
             if previous == Some(&view.token) {
                 return false;
             }
-            if let Some((base, dirs)) = &view.delta {
+            if let Some((base, entries)) = &view.delta {
                 if previous == Some(base) {
-                    return path.parent().is_none_or(|p| dirs.contains(p));
+                    return entries.contains(path);
                 }
             }
             true
@@ -115,6 +117,18 @@ impl Pair {
         self.prior.is_some()
     }
 
+    /// Both inventories still prove the result of the last successful comparison
+    /// for this entry, even for whole-second timestamps.
+    pub fn verified_entry(&self, path: &Path) -> bool {
+        self.source.is_some()
+            && self.destination.is_some()
+            && self
+                .prior
+                .as_ref()
+                .is_some_and(|v| v.source.is_some() && v.destination.is_some())
+            && !self.verify(path)
+    }
+
     pub fn tracked_sides_unchanged(&self) -> bool {
         !self.unstable
             && self.prior.as_ref().is_some_and(|p| {
@@ -124,11 +138,52 @@ impl Pair {
     }
 
     pub fn confirm(&self, files: usize) {
-        let version = Version {
+        self.save_version(Version {
             source: self.source.as_ref().map(|v| v.token.clone()),
             destination: self.destination.as_ref().map(|v| v.token.clone()),
             files,
-        };
+        });
+    }
+
+    // Called only after a successful publication under the common-root lock.
+    // Keep the pre-copy source token so a source edit during staging is replayed.
+    // Only advance the destination token if its fresh inventory matches the plan.
+    pub fn confirm_publication(&self, cache: &Cache, dest: &Path, mirror: bool, files: usize) {
+        #[cfg(not(windows))]
+        let _ = (cache, dest, mirror, files);
+        #[cfg(windows)]
+        if let Some(source) = self.source.as_ref().filter(|_| !self.unstable) {
+            let Some(saved) = cache.observe(
+                dest,
+                &self.destination_key,
+                "",
+                false,
+                ntfs::FileAccess::PublishedUnderLock,
+                &|_, _| true,
+            ) else {
+                return;
+            };
+            if mirror && source.tree.len() != saved.tree.len() {
+                return;
+            }
+            let mut count = 0;
+            for (path, entry) in source.tree.iter() {
+                if saved.tree.get(path) != Some(entry) {
+                    return;
+                }
+                count += usize::from(matches!(entry, crate::sync::Entry::File { .. }));
+            }
+            if count == files {
+                self.save_version(Version {
+                    source: Some(source.token.clone()),
+                    destination: Some(saved.token),
+                    files,
+                });
+            }
+        }
+    }
+
+    fn save_version(&self, version: Version) {
         // Keep the last proof when a previously journalled side is temporarily unreadable.
         if self.prior.as_ref().is_some_and(|p| {
             (p.source.is_some() && version.source.is_none())
@@ -172,7 +227,7 @@ impl Cache {
         {
             let cache_dir = crate::backup::resolved_path(&self.dir).ok()?;
             let source_path = source.canonicalize().ok()?;
-            let dest_path = dest.canonicalize().ok()?;
+            let dest_path = crate::backup::resolved_path(dest).ok()?;
             for root in [&source_path, &dest_path] {
                 if cache_dir.starts_with(root) || root.starts_with(&cache_dir) {
                     return None;
@@ -207,8 +262,22 @@ impl Cache {
                 (None, None)
             } else {
                 (
-                    self.observe(source, &sk, policy, git_dirs, &include),
-                    self.observe(dest, &dk, "", false, &|_, _| true),
+                    self.observe(
+                        source,
+                        &sk,
+                        policy,
+                        git_dirs,
+                        ntfs::FileAccess::CheckWriters,
+                        &include,
+                    ),
+                    self.observe(
+                        dest,
+                        &dk,
+                        "",
+                        false,
+                        ntfs::FileAccess::CheckWriters,
+                        &|_, _| true,
+                    ),
                 )
             };
             let unstable = resumed.is_none()
@@ -224,6 +293,7 @@ impl Cache {
                 record,
                 resumed,
                 unstable,
+                destination_key: dk,
             })
         }
     }
@@ -244,6 +314,7 @@ mod tests {
             fs::create_dir_all(root.join("a")).unwrap();
             fs::create_dir_all(root.join("b")).unwrap();
             fs::write(root.join("a/file"), "old").unwrap();
+            fs::write(root.join("a/neighbor"), "unchanged").unwrap();
             fs::write(root.join("b/other"), "other").unwrap();
         }
         let vol = ntfs::Volume::open(&src).expect("query journal");
@@ -262,11 +333,11 @@ mod tests {
                 .pair(&src, &dest, "rules", true, false, |_, _| true)
                 .unwrap()
         };
-        pair(&cache).confirm(2);
+        pair(&cache).confirm(3);
         fs::write(temp.path().join("unrelated"), "2").unwrap();
-        assert_eq!(pair(&cache).unchanged(), Some(2));
+        assert_eq!(pair(&cache).unchanged(), Some(3));
         let cache = Cache::new(cache_dir);
-        assert_eq!(pair(&cache).unchanged(), Some(2));
+        assert_eq!(pair(&cache).unchanged(), Some(3));
         let file = src.join("a/file");
         let mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&file).unwrap());
         fs::write(&file, "new").unwrap();
@@ -274,8 +345,9 @@ mod tests {
         let changed = pair(&cache);
         assert!(changed.unchanged().is_none());
         assert!(changed.verify(Path::new("a/file")));
+        assert!(!changed.verify(Path::new("a/neighbor")));
         assert!(!changed.verify(Path::new("b/other")));
-        changed.confirm(2);
+        changed.confirm(3);
         fs::remove_file(dest.join("b/other")).unwrap();
         let missing = pair(&cache);
         assert!(missing.unchanged().is_none());
@@ -334,5 +406,25 @@ mod tests {
         let replaced = pair(&restarted, "one");
         assert!(replaced.unchanged().is_none());
         assert!(replaced.source.unwrap().tree.is_empty());
+
+        // A hard link can be modified through a path outside a locked backup.
+        let linked = dst.join("linked");
+        fs::write(&linked, b"old").unwrap();
+        let alias = temp.path().join("outside");
+        fs::hard_link(&linked, &alias).unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(alias).unwrap();
+        let published = || {
+            restarted.observe(
+                &dst,
+                "published",
+                "",
+                false,
+                ntfs::FileAccess::PublishedUnderLock,
+                &|_, _| true,
+            )
+        };
+        assert!(published().is_none());
+        drop(writer);
+        assert!(published().is_some());
     }
 }

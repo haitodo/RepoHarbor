@@ -6,6 +6,50 @@ fn write_at_fixed_time(path: &Path, data: &[u8]) {
     set_file_mtime(path, FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
 }
 
+#[test]
+fn first_managed_additive_backup_cannot_replace_a_folder_that_appears_before_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("backup");
+    let source = tmp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(source.join("empty")).unwrap();
+    fs::write(source.join("doc"), b"source").unwrap();
+    let mut target = custom_folder(&source);
+    target.sync_deletions = false;
+    let custom = root.join("Files");
+    fs::create_dir(&custom).unwrap();
+    target.custom_destination = Some(custom.display().to_string());
+    let base = root.to_str().unwrap();
+    let dest = resolve_custom_target_dest_root(&target, base).unwrap();
+    let _guard = crate::state::lock_repository_destination(&root).unwrap();
+    let catalog = Catalog::open(&root).unwrap();
+    let options = BackupOptions {
+        catalog: Some(&catalog),
+        ..Default::default()
+    };
+    let confirm = |_| panic!("additive backup requested deletion confirmation");
+    let interrupted =
+        backup_custom_target(&mut target, base, options, &confirm, |step, _, _, _, _| {
+            if step == sync::RECHECKING {
+                fs::create_dir_all(&dest).unwrap();
+                fs::write(dest.join("keep"), b"existing").unwrap();
+            }
+        });
+    assert!(!interrupted.success);
+    assert_eq!(interrupted.source_files_copied, 0);
+    assert!(!dest.join("doc").exists());
+    assert!(!dest.join("empty").exists());
+    assert_eq!(fs::read(dest.join("keep")).unwrap(), b"existing");
+    let retry = backup_custom_target(&mut target, base, options, &confirm, |_, _, _, _, _| {});
+    assert!(retry.success, "{}", retry.message);
+    assert_eq!(retry.source_files_copied, 1);
+    assert_eq!(retry.retired_entries, 0);
+    assert!(target.sync_scope.is_none());
+    assert_eq!(fs::read(dest.join("doc")).unwrap(), b"source");
+    assert!(dest.join("empty").is_dir());
+    assert_eq!(fs::read(dest.join("keep")).unwrap(), b"existing");
+}
+
 fn run(target: &mut CustomBackupTarget, root: &Path, strict: bool) -> (usize, usize) {
     let _lock = crate::state::lock_repository_destination(root).unwrap();
     let catalog = Catalog::open(root).unwrap();

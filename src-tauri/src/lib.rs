@@ -4,6 +4,7 @@ pub mod commands;
 pub mod config;
 #[cfg(windows)]
 mod content_cache;
+mod copy_engine;
 pub mod github;
 mod journal;
 pub mod matcher;
