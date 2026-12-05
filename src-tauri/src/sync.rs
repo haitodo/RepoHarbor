@@ -1,5 +1,5 @@
 use crate::backup::{
-    install_temp_file, resolved_path, timestamps_need_copy, ContentCheck, CopyStats,
+    compare_timestamps, install_temp_file, resolved_path, ContentCheck, CopyStats,
 };
 use crate::copy_engine::{
     destination_key, publish_new, stage_jobs, timed, Backend, CopyJob, CopyMetrics, CopySettings,
@@ -40,6 +40,13 @@ pub enum Entry {
 
 pub type Tree = BTreeMap<PathBuf, Entry>;
 
+pub(crate) struct PlannedSource<'a> {
+    pub tree: &'a std::sync::Arc<Tree>,
+    pub decisions: &'a BTreeMap<PathBuf, bool>,
+    pub inputs: Option<&'a HashMap<PathBuf, PathBuf>>,
+    pub preserve_extras: bool,
+}
+
 impl Entry {
     pub fn file(metadata: &fs::Metadata, git_dirty: bool) -> io::Result<Self> {
         Ok(Self::File {
@@ -57,9 +64,9 @@ impl Entry {
         matching_timestamps: bool,
         bypass_cache: bool,
         catalog: Option<&crate::catalog::Catalog>,
-    ) -> bool {
+    ) -> io::Result<bool> {
         match (self, saved) {
-            (Self::Directory, Some(Self::Directory)) => false,
+            (Self::Directory, Some(Self::Directory)) => Ok(false),
             (
                 Self::File {
                     size,
@@ -77,16 +84,16 @@ impl Entry {
                 } else {
                     ContentCheck::AmbiguousTimestamps
                 };
-                size != saved_size
-                    || timestamps_need_copy(
+                Ok(size != saved_size
+                    || compare_timestamps(
                         source,
                         *modified,
                         destination,
                         *saved_time,
                         check.managed(catalog, bypass_cache),
-                    )
+                    )?)
             }
-            _ => true,
+            _ => Ok(true),
         }
     }
 }
@@ -135,14 +142,43 @@ fn check_directory(path: &Path) -> Result<bool, String> {
 }
 
 pub fn destination_tree(destination: &Path) -> Result<Tree, String> {
+    inspect_destination(destination, None)
+}
+
+fn inspect_destination(
+    destination: &Path,
+    selected: Option<&HashMap<PathBuf, (&PathBuf, &Entry)>>,
+) -> Result<Tree, String> {
     let mut tree = Tree::new();
     if !check_directory(destination)? {
         return Ok(tree);
     }
-    for entry in WalkDir::new(destination).min_depth(1) {
+    let mut walker = WalkDir::new(destination).min_depth(1).into_iter();
+    let mut replaced_directory: Option<PathBuf> = None;
+    while let Some(entry) = walker.next() {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let relative = path.strip_prefix(destination).map_err(|e| e.to_string())?;
+        if let Some(selected) = selected {
+            // An additive replacement previews every descendant it would archive.
+            // Other unselected subtrees, including other backups, are never walked.
+            if !replaced_directory
+                .as_ref()
+                .is_some_and(|dir| relative.starts_with(dir))
+            {
+                let Some(&(spelling, wanted)) = selected.get(&destination_key(relative)) else {
+                    if entry.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    continue;
+                };
+                if entry.file_type().is_dir()
+                    && (relative != spelling || wanted != &Entry::Directory)
+                {
+                    replaced_directory = Some(relative.to_owned());
+                }
+            }
+        }
         let metadata = entry.metadata().map_err(|e| e.to_string())?;
         if is_link(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
             return Err(format!(
@@ -172,6 +208,7 @@ pub fn has_changes(
     source: &Path,
     destination: &Path,
     catalog: Option<&crate::catalog::Catalog>,
+    strict: bool,
 ) -> Result<bool, String> {
     if !check_directory(destination)? {
         return Ok(true);
@@ -179,14 +216,16 @@ pub fn has_changes(
     let disk = destination_tree(destination)?;
     Ok(tree.len() != disk.len()
         || tree.iter().any(|(path, entry)| {
-            entry.needs_copy(
-                disk.get(path),
-                &source.join(path),
-                &destination.join(path),
-                false,
-                false,
-                catalog,
-            )
+            entry
+                .needs_copy(
+                    disk.get(path),
+                    &source.join(path),
+                    &destination.join(path),
+                    strict,
+                    strict,
+                    catalog,
+                )
+                .unwrap_or(true)
         }))
 }
 
@@ -326,6 +365,19 @@ impl FolderSync<'_> {
         &self,
         read_source: impl Fn() -> Result<Tree, String> + Sync,
         metrics: &mut CopyMetrics,
+        report: impl FnMut(&str, &CopyStats),
+    ) -> Result<SyncOutcome, String> {
+        self.run_planned(read_source, None, || Ok(()), metrics, report)
+    }
+
+    /// A decision applies only to a source entry covered by a committed ledger snapshot.
+    /// The physical tree still determines retirement, type changes and the first sync preview.
+    pub(crate) fn run_planned(
+        &self,
+        read_source: impl Fn() -> Result<Tree, String> + Sync,
+        plan: Option<PlannedSource<'_>>,
+        before_write: impl FnOnce() -> Result<(), String>,
+        metrics: &mut CopyMetrics,
         mut report: impl FnMut(&str, &CopyStats),
     ) -> Result<SyncOutcome, String> {
         let scope = folder_scope(self.source, self.destination, self.revision)?;
@@ -345,7 +397,9 @@ impl FolderSync<'_> {
         if self.new_only && existed {
             return Err("新規バックアップ先がすでに存在します。再実行してください。".into());
         }
-        let needs_confirmation = !self.new_only && self.previous_scope != Some(scope.as_str());
+        let preserve_extras = plan.as_ref().is_some_and(|p| p.preserve_extras);
+        let needs_confirmation =
+            !self.new_only && (preserve_extras || self.previous_scope != Some(scope.as_str()));
         let journal = self.journal.filter(|_| !self.compare_contents);
         if journal.is_some() {
             crate::backup::check_separate_directories(self.source, self.destination)
@@ -368,9 +422,24 @@ impl FolderSync<'_> {
                 });
             }
         }
+        let using_ledger = plan.is_some();
+        let observed = plan.as_ref().map(|p| p.tree.clone());
+        let selected = plan
+            .as_ref()
+            .filter(|p| p.preserve_extras && existed)
+            .map(|p| {
+                p.tree
+                    .iter()
+                    .map(|(path, entry)| (destination_key(path), (path, entry)))
+                    .collect()
+            });
+        let read_disk = || inspect_destination(destination, selected.as_ref());
         let (original, disk) = timed(&mut metrics.discovery, || {
             rayon::join(
                 || {
+                    if let Some(tree) = observed {
+                        return Ok(tree);
+                    }
                     journal.and_then(|p| p.source.as_ref()).map_or_else(
                         || read_source().map(std::sync::Arc::new),
                         |v| Ok(v.tree.clone()),
@@ -378,7 +447,7 @@ impl FolderSync<'_> {
                 },
                 || {
                     journal.and_then(|p| p.destination.as_ref()).map_or_else(
-                        || destination_tree(destination).map(std::sync::Arc::new),
+                        || read_disk().map(std::sync::Arc::new),
                         |v| Ok(v.tree.clone()),
                     )
                 },
@@ -395,6 +464,7 @@ impl FolderSync<'_> {
         }
         if existed
             && !needs_confirmation
+            && plan.is_none()
             && !self.compare_contents
             && !self.verify_matching
             && journal.is_none_or(|p| p.tracked_sides_unchanged())
@@ -435,6 +505,13 @@ impl FolderSync<'_> {
             if is_top_level {
                 retired.push(path.clone());
             }
+            if using_ledger
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(RETIRED_FOLDER))
+            {
+                return Err("同期先に退避領域が含まれています。".into());
+            }
             retired_count += 1;
             if needs_confirmation {
                 items.push(if *kind == Entry::Directory {
@@ -469,6 +546,12 @@ impl FolderSync<'_> {
             .parent()
             .ok_or("同期先に親フォルダがありません。")?;
         let mut staging = None;
+        let mut before_write = Some(before_write);
+        let mut begin = |metrics: &mut CopyMetrics| {
+            before_write
+                .take()
+                .map_or(Ok(()), |f| timed(&mut metrics.ledger_write, f))
+        };
         let mut changed = !existed || !retired.is_empty();
         let mut stats = CopyStats::default();
         let mut copies = Vec::new();
@@ -478,7 +561,13 @@ impl FolderSync<'_> {
                 changed |= !retained_directories.contains(path);
                 continue;
             }
-            let source = self.source.join(path);
+            let source = match plan.as_ref().and_then(|p| p.inputs) {
+                Some(inputs) => inputs
+                    .get(path)
+                    .ok_or("コピー元の対応がありません。")?
+                    .clone(),
+                None => self.source.join(path),
+            };
             let destination = self.destination.join(path);
             let saved = disk.get(path);
             let verified = self.managed_destination
@@ -486,8 +575,19 @@ impl FolderSync<'_> {
                 && !self.verify_matching
                 && saved == Some(wanted)
                 && journal.is_some_and(|p| p.verified_entry(path));
-            let needs_copy = *wanted == Entry::Directory
-                || (!verified
+            let planned = plan
+                .as_ref()
+                .and_then(|p| p.decisions.get(path))
+                .copied()
+                .filter(|_| {
+                    !is_replacement(path) && saved.is_some_and(|entry| same_kind(entry, wanted))
+                });
+            let needs_copy = if *wanted == Entry::Directory {
+                true
+            } else if let Some(copy) = planned {
+                copy
+            } else {
+                !verified
                     && timed(&mut metrics.comparison, || {
                         wanted.needs_copy(
                             saved,
@@ -500,9 +600,12 @@ impl FolderSync<'_> {
                             self.compare_contents,
                             self.catalog,
                         )
-                    }));
+                    })
+                    .map_err(|e| format!("{}: {e}", destination.display()))?
+            };
             if needs_copy {
                 if staging.is_none() {
+                    begin(metrics)?;
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     staging = Some(StagingDir(Some(
                         tempfile::Builder::new()
@@ -525,7 +628,8 @@ impl FolderSync<'_> {
                     copies.push(PendingCopy {
                         path,
                         staged,
-                        job: CopyJob::new(source, destination, *size, *modified),
+                        job: CopyJob::new(source, destination, *size, *modified)
+                            .with_flush(using_ledger),
                     });
                 }
             } else {
@@ -571,7 +675,7 @@ impl FolderSync<'_> {
             !self.managed_destination || needs_confirmation || self.compare_contents;
         let (current_source, current_disk) = timed(&mut metrics.recheck, || {
             if recheck_destination {
-                let (source, disk) = rayon::join(&read_source, || destination_tree(destination));
+                let (source, disk) = rayon::join(&read_source, &read_disk);
                 Ok::<_, String>((source?, Some(disk?)))
             } else {
                 Ok((read_source()?, None))
@@ -583,6 +687,10 @@ impl FolderSync<'_> {
             || check_directory(self.destination)? != existed
         {
             return Err("確認後にコピー元または保存先が変わりました。再実行してください。".into());
+        }
+        if changed {
+            // Empty-directory creation and retirement can publish without staging a file.
+            begin(metrics)?;
         }
         timed(&mut metrics.catalog, || -> Result<(), String> {
             let Some(catalog) = self.catalog else {

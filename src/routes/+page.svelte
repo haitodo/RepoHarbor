@@ -132,7 +132,7 @@
 
     void checkCustomTargetsStatus();
     if (config.githubToken) void handleFetchGithub();
-    if (await handleScanLocal(false)) await rematch();
+    if (await handleScanLocal(false)) await rematch(true);
   });
 
   onDestroy(() => {
@@ -180,7 +180,7 @@
       const cached = await invoke<LocalRepo[]>('get_local_cache');
       if (cached && cached.length > 0) {
         localRepos = cached;
-        await rematch();
+        await rematch(false);
       }
     } catch (e) {
       console.error('キャッシュ読み込みエラー:', e);
@@ -271,7 +271,7 @@
     }
   }
 
-  async function rematch(checkLocalFiles = false) {
+  async function rematch(checkLocalFiles = true) {
     githubMatchPending = false;
     const request = ++matchRequest;
     const since = resultRevision;
@@ -332,6 +332,11 @@
     if (targets.size) {
       customTargets = customTargets.map(t => targets.get(t.id) ?? t);
       config = { ...config, customTargets };
+    }
+    // The final response arrives after the destination lock has been released.
+    if (results.some(result => result.overlapsInvalidated)) {
+      void checkCustomTargetsStatus();
+      void rematch();
     }
   }
 
@@ -430,13 +435,13 @@
       } else if (res.skipped) {
         showToast(`${repo.name} は既に最新です。${expirySummary(res.expiredRetirements)}`, 'info');
       } else if (res.success) {
-        const message = repo.syncDeletions ? `${repo.name}: ${res.message}` :
+        const message = repo.syncDeletions || res.retiredEntries ? `${repo.name}: ${res.message}` :
           `${repo.name} のバックアップが完了しました。${res.sourceFilesCopied > 0 ? `(${res.sourceFilesCopied}件更新)` : ''}`;
         showToast(message + expirySummary(res.expiredRetirements), 'success');
       } else {
         showToast(`${repo.name} バックアップ失敗: ${res.message}`, 'error');
       }
-      if (!res.success || choices[repo.id]?.kind === 'existing') void rematch();
+      if (!res.overlapsInvalidated && (!res.success || choices[repo.id]?.kind === 'existing')) void rematch();
     } catch (e) {
       showToast(`バックアップエラー: ${e}`, 'error');
       backupProgress = null;
@@ -540,7 +545,7 @@
       } else if (res.skipped) {
         showToast(`${target.name}: 差分なし。${expirySummary(res.expiredRetirements)}`, 'info');
       } else if (res.success) {
-        const message = target.syncDeletions ? `${target.name}: ${res.message}` :
+        const message = target.syncDeletions || res.retiredEntries ? `${target.name}: ${res.message}` :
           `${target.name} の差分バックアップ完了！ (${res.sourceFilesCopied}件更新 / ${res.filesSkipped || 0}件スキップ)`;
         showToast(message + expirySummary(res.expiredRetirements), 'success');
       } else {
@@ -562,7 +567,7 @@
         handleScanLocal(false, false),
         checkDriveConnected()
       ]);
-      if (!scanned || !await rematch()) return;
+      if (!scanned || !await rematch(false)) return;
     } finally {
       isCheckingBackup = false;
       if (githubMatchPending) void rematch();
@@ -627,7 +632,7 @@
       if (totalCancelled > 0) msg += `（${totalCancelled} 件キャンセル）`;
       if (totalRetired > 0) msg += `（${totalRetired} 項目を退避）`;
       showToast(msg + expirySummary(totalExpired), totalFailed > 0 ? 'error' : 'success');
-      if (selectedRepos.length && (totalFailed || Object.values(choices).some(c => c.kind === 'existing'))) void rematch();
+      if (selectedRepos.length && !results.some(r => r.overlapsInvalidated) && (totalFailed || Object.values(choices).some(c => c.kind === 'existing'))) void rematch();
 
     } catch (e) {
       showToast(`選択差分保存エラー: ${e}`, 'error');

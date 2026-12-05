@@ -117,15 +117,52 @@ struct Record {
 }
 
 pub(crate) struct Catalog {
+    ledger: Option<crate::ledger::Ledger>,
+    status_lock: Option<(crate::state::DestinationReadGuard, Option<File>)>,
     root: PathBuf,
     path: PathBuf,
     records: RefCell<BTreeMap<String, Record>>,
+    loaded: std::cell::Cell<bool>,
     dirty: std::cell::Cell<bool>,
     published: std::cell::Cell<bool>,
 }
 
 impl Catalog {
+    pub(crate) fn ledger(&self) -> Option<&crate::ledger::Ledger> {
+        self.ledger.as_ref()
+    }
+
+    pub(crate) fn open_with_ledger(root: &Path) -> Result<Self, String> {
+        let mut catalog = Self::deferred(root, catalog_path(root)).map_err(|e| e.to_string())?;
+        catalog.ledger = crate::ledger::Ledger::open(root, false)?;
+        Ok(catalog)
+    }
+
+    pub(crate) fn status(root: &Path) -> Result<Option<Self>, String> {
+        if root.as_os_str().is_empty() || !root.is_dir() {
+            return Ok(None);
+        }
+        let read = crate::state::try_lock_destination_read(root)
+            .ok_or("保存先のバックアップが進行中です。")?;
+        let lock = match File::open(crate::state::destination_lock_path(root)) {
+            Ok(file) => {
+                file.try_lock_shared()
+                    .map_err(|e| format!("保存先を確認できません: {e}"))?;
+                Some(file)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut catalog = Self::deferred(root, catalog_path(root)).map_err(|e| e.to_string())?;
+        if lock.is_some() {
+            catalog.ledger = crate::ledger::Ledger::open(root, true)?;
+        }
+        catalog.status_lock = Some((read, lock));
+        Ok(Some(catalog))
+    }
+
     /// Load a read-only snapshot for status checks without holding the lock across scans.
+    #[cfg(test)]
     pub fn for_status(root: &Path) -> Option<Self> {
         if root.as_os_str().is_empty() || !root.is_dir() {
             return None;
@@ -136,26 +173,47 @@ impl Catalog {
         Self::open(root).ok()
     }
 
+    #[cfg(test)]
     pub fn open(root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
         Self::load(&root, catalog_path(&root))
     }
 
+    #[cfg(test)]
     pub(crate) fn load(root: &Path, path: PathBuf) -> io::Result<Self> {
+        let catalog = Self::deferred(root, path)?;
+        catalog.read_records()?;
+        Ok(catalog)
+    }
+
+    fn deferred(root: &Path, path: PathBuf) -> io::Result<Self> {
         let root = root.canonicalize()?;
         let path = crate::backup::resolved_path(&path)?;
-        let records = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e),
-        };
         Ok(Self {
+            ledger: None,
+            status_lock: None,
             root,
             path,
-            published: (!records.is_empty()).into(),
-            records: records.into(),
+            published: false.into(),
+            loaded: false.into(),
+            records: RefCell::default(),
             dirty: false.into(),
         })
+    }
+
+    // A clean SQLite comparison never needs the legacy JSON digest catalog.
+    fn read_records(&self) -> io::Result<()> {
+        if !self.loaded.get() {
+            let records = match fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(e) => return Err(e),
+            };
+            self.published.set(!records.is_empty());
+            *self.records.borrow_mut() = records;
+            self.loaded.set(true);
+        }
+        Ok(())
     }
 
     // Resolve links before granting trust. Config, logs, mirrors and retirement
@@ -167,6 +225,10 @@ impl Catalog {
 
     /// Limit folder-level optimizations to payloads under the locked common root.
     pub fn manages_folder(&self, path: &Path) -> bool {
+        self.manages_payload_root(path, false)
+    }
+
+    pub(crate) fn manages_payload_root(&self, path: &Path, explicit: bool) -> bool {
         let Ok(path) = crate::backup::resolved_path(path) else {
             return false;
         };
@@ -174,25 +236,51 @@ impl Catalog {
             return false;
         };
         payload_key(&key)
+            || (explicit
+                && ["Files", "Repositories"]
+                    .iter()
+                    .any(|n| key.eq_ignore_ascii_case(n)))
     }
 
     fn relative_key(&self, path: &Path) -> Option<String> {
         let rel = path.strip_prefix(&self.root).ok()?;
-        let first = rel.components().next()?.as_os_str();
-        if [crate::state::CONFIG_DIR, "Logs", "GitMirror"]
-            .iter()
-            .any(|s| first.eq_ignore_ascii_case(s))
-            || rel.components().any(|c| {
-                c.as_os_str()
-                    .eq_ignore_ascii_case(crate::sync::RETIRED_FOLDER)
-            })
-        {
+        if Self::reserved(rel) {
             return None;
         }
         normalized_key(rel)
     }
 
+    fn reserved(relative: &Path) -> bool {
+        relative.components().next().is_some_and(|c| {
+            [crate::state::CONFIG_DIR, "Logs", "GitMirror"]
+                .iter()
+                .any(|name| c.as_os_str().eq_ignore_ascii_case(name))
+        }) || relative.components().any(|c| {
+            c.as_os_str()
+                .eq_ignore_ascii_case(crate::sync::RETIRED_FOLDER)
+        })
+    }
+
+    pub(crate) fn check_output(&self, path: &Path, subtree: bool) -> io::Result<()> {
+        let resolved = crate::backup::resolved_path(path)?;
+        if (subtree && self.root.starts_with(&resolved))
+            || resolved.strip_prefix(&self.root).is_ok_and(Self::reserved)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "保存先がアプリの管理領域と重なっています: {}",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn equal(&self, src: &Path, dest: &Path, strict: bool) -> io::Result<Option<bool>> {
+        if strict && self.ledger.is_some() {
+            return Ok(None); // caller compares both open files directly
+        }
         let Some(key) = self.key(dest) else {
             return Ok(None);
         };
@@ -200,6 +288,7 @@ impl Catalog {
         let Some(stamp) = Stamp::from_metadata(&saved, &saved.metadata()?) else {
             return Ok(None);
         };
+        self.read_records()?;
         let known = self
             .records
             .borrow()
@@ -236,6 +325,7 @@ impl Catalog {
     // crash can lose the optimization, even if the replacement has identical
     // metadata. It cannot republish the old digest for the new bytes.
     pub fn before_write(&self, dest: &Path, subtree: bool) -> io::Result<()> {
+        self.check_output(dest, subtree)?;
         let resolved = crate::backup::resolved_path(dest)?;
         let conflicts = |managed: &Path| {
             path_eq(&resolved, managed) || (subtree && path_is_ancestor_or_eq(&resolved, managed))
@@ -243,6 +333,14 @@ impl Catalog {
         if conflicts(&self.path)
             || conflicts(&crate::state::destination_lock_path(&self.root))
             || conflicts(&crate::state::backup_state_path(&self.root))
+            || [
+                "backup-ledger.sqlite3",
+                "backup-ledger.sqlite3-journal",
+                "backup-ledger.sqlite3-wal",
+                "backup-ledger.sqlite3-shm",
+            ]
+            .iter()
+            .any(|name| conflicts(&self.root.join(crate::state::CONFIG_DIR).join(name)))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -271,6 +369,7 @@ impl Catalog {
     }
 
     fn invalidate(&self, key: String, subtree: bool) -> io::Result<()> {
+        self.read_records()?;
         let mut records = self.records.borrow_mut();
         // Descendants are contiguous in the ordered map. Siblings such as
         // "docs-old" must survive invalidation of "docs".
@@ -304,6 +403,9 @@ impl Catalog {
     }
 
     pub fn copied(&self, source_mtime: std::time::SystemTime, dest: &Path) -> io::Result<()> {
+        if self.ledger.is_some() && self.manages_folder(dest) {
+            return Ok(());
+        }
         let source_time = FileTime::from_system_time(source_mtime);
         // The job verified this source timestamp while staging. Precise timestamps
         // need no digest, so avoid resolving the path and opening the installed file.
@@ -321,6 +423,7 @@ impl Catalog {
         let Some(stamp) = Stamp::from_metadata(&file, &meta) else {
             return Ok(());
         };
+        self.read_records()?;
         self.remember(
             key,
             Record {

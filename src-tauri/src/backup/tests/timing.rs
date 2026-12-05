@@ -2,6 +2,96 @@ use super::*;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+#[test]
+#[ignore = "creates two synthetic backup targets; run in release mode for timings"]
+fn time_ledger_reopened_unchanged_targets() {
+    use crate::catalog::Catalog;
+
+    for files in [1394, 3966] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let backup = temp.path().join("backup");
+        let cache_dir = temp.path().join("journal-cache");
+        fs::create_dir(&backup).unwrap();
+        let time = FileTime::from_unix_time(1_700_000_000, 0);
+        for n in 0..files {
+            let group = source.join((n / 100).to_string());
+            if n % 100 == 0 {
+                fs::create_dir_all(&group).unwrap();
+            }
+            let path = group.join(format!("{n}.bin"));
+            fs::write(&path, [42; 1024]).unwrap();
+            set_file_mtime(path, time).unwrap();
+        }
+        let base = backup.to_str().unwrap();
+        let mut target = custom_folder(&source);
+        target.sync_deletions = false;
+        let run = |target: &mut CustomBackupTarget| {
+            let _lock = crate::state::lock_repository_destination(&backup).unwrap();
+            let catalog = Catalog::open_with_ledger(&backup).unwrap();
+            assert!(catalog.ledger().is_some());
+            let journal = crate::journal::Cache::new(cache_dir.clone());
+            let mut fast = false;
+            let result = backup_custom_target(
+                target,
+                base,
+                BackupOptions {
+                    catalog: Some(&catalog),
+                    journal: Some(&journal),
+                    ..Default::default()
+                },
+                &|_| panic!("unexpected retirement confirmation"),
+                |step, _, _, _, _| {
+                    fast |= step == "台帳で差分確認済み";
+                },
+            );
+            assert!(result.success, "{}", result.message);
+            catalog.commit().unwrap();
+            (result, fast)
+        };
+        assert_eq!(run(&mut target).0.source_files_copied, files);
+        let mut statuses = Vec::new();
+        let mut backups = Vec::new();
+        for _ in 0..5 {
+            BODY_COMPARISONS.set(0);
+            crate::catalog::DESTINATION_READS.set(0);
+            crate::content_cache::SOURCE_READS.set(0);
+            let start = Instant::now();
+            {
+                let catalog = Catalog::status(&backup).unwrap().unwrap();
+                assert!(catalog.ledger().is_some());
+                let journal = crate::journal::Cache::new(cache_dir.clone());
+                assert!(!custom_target_needs_backup(
+                    &target,
+                    base,
+                    BackupOptions {
+                        catalog: Some(&catalog),
+                        journal: Some(&journal),
+                        ..Default::default()
+                    }
+                ));
+            }
+            statuses.push(start.elapsed());
+            let start = Instant::now();
+            let (result, fast) = run(&mut target);
+            backups.push(start.elapsed());
+            assert!(fast && result.skipped, "{}", result.message);
+            assert_eq!(result.files_skipped, files);
+            assert_eq!(
+                (result.source_files_copied, result.bytes_transferred),
+                (0, 0)
+            );
+            assert_eq!(BODY_COMPARISONS.get(), 0);
+            assert_eq!(crate::catalog::DESTINATION_READS.get(), 0);
+            assert_eq!(crate::content_cache::SOURCE_READS.get(), 0);
+        }
+        statuses.sort_unstable();
+        backups.sort_unstable();
+        eprintln!("ledger {files} files × 1 KiB, 5 reopened sessions: status median {:?}, backup median {:?}; copied 0, copied bytes 0", statuses[2], backups[2]);
+    }
+}
+
 // Exercise the additive backup's actual file selection and comparison policy. Do not
 // call backup_custom_target here: differences must only be counted on a live backup.
 #[cfg(windows)]

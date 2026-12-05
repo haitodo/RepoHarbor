@@ -267,7 +267,7 @@ pub(crate) fn file_identity(file: &File) -> Option<(u64, u64)> {
     (id != 0 && info.nNumberOfLinks != 0).then_some((u64::from(info.dwVolumeSerialNumber), id))
 }
 
-fn volume_path(file: &File) -> Option<Vec<u16>> {
+pub(crate) fn volume_path(file: &File) -> Option<Vec<u16>> {
     let h = file.as_raw_handle();
     let mut path = vec![0u16; 512];
     loop {

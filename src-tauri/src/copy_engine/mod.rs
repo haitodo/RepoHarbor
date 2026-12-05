@@ -34,6 +34,8 @@ pub(crate) struct CopyMetrics {
     pub(crate) recheck: Duration,
     pub(crate) publication: Duration,
     pub(crate) catalog: Duration,
+    pub(crate) ledger_read: Duration,
+    pub(crate) ledger_write: Duration,
     pub(crate) workers: usize,
 }
 
@@ -44,7 +46,7 @@ impl fmt::Display for CopyMetrics {
         }
         write!(
             f,
-            ", CopyWorkers: {}, ScanMs: {:.3}, CompareMs: {:.3}, StageMs: {:.3}, RecheckMs: {:.3}, PublishMs: {:.3}, CatalogMs: {:.3}",
+            ", CopyWorkers: {}, ScanMs: {:.3}, CompareMs: {:.3}, StageMs: {:.3}, RecheckMs: {:.3}, PublishMs: {:.3}, CatalogMs: {:.3}, LedgerReadMs: {:.3}, LedgerWriteMs: {:.3}",
             self.workers,
             self.discovery.as_secs_f64() * 1000.0,
             self.comparison.as_secs_f64() * 1000.0,
@@ -52,6 +54,8 @@ impl fmt::Display for CopyMetrics {
             self.recheck.as_secs_f64() * 1000.0,
             self.publication.as_secs_f64() * 1000.0,
             self.catalog.as_secs_f64() * 1000.0,
+            self.ledger_read.as_secs_f64() * 1000.0,
+            self.ledger_write.as_secs_f64() * 1000.0,
         )
     }
 }
@@ -153,6 +157,7 @@ pub(crate) struct CopyJob {
     pub(crate) source: PathBuf,
     pub(crate) destination: PathBuf,
     expected: SourceStamp,
+    flush_before_publish: bool,
 }
 
 impl CopyJob {
@@ -166,6 +171,7 @@ impl CopyJob {
             source,
             destination,
             expected: SourceStamp { size, modified },
+            flush_before_publish: false,
         }
     }
 
@@ -178,11 +184,17 @@ impl CopyJob {
             source: source.to_owned(),
             destination: destination.to_owned(),
             expected: SourceStamp::read(meta)?,
+            flush_before_publish: false,
         })
     }
 
     pub(crate) fn size(&self) -> u64 {
         self.expected.size
+    }
+
+    pub(crate) fn with_flush(mut self, flush: bool) -> Self {
+        self.flush_before_publish = flush;
+        self
     }
 
     pub(crate) fn modified(&self) -> SystemTime {
@@ -226,8 +238,9 @@ impl CopyJob {
         if copied.len() != self.expected.size {
             return Err(self.changed());
         }
-        if copied.modified()? != self.expected.modified {
-            // Windows requires the read-only attribute to be cleared for timestamp changes.
+        let set_time = copied.modified()? != self.expected.modified;
+        if set_time || self.flush_before_publish {
+            // Windows requires write access to set the time or flush the staged file.
             #[cfg(windows)]
             if copied.permissions().readonly() {
                 let mut writable = copied.permissions();
@@ -235,11 +248,25 @@ impl CopyJob {
                 writable.set_readonly(false);
                 fs::set_permissions(temp, writable)?;
             }
-            set_file_mtime(temp, FileTime::from_last_modification_time(&before))?;
+            let finalize = || -> io::Result<()> {
+                if set_time {
+                    set_file_mtime(temp, FileTime::from_last_modification_time(&before))?;
+                }
+                if self.flush_before_publish {
+                    #[cfg(windows)]
+                    let file = fs::OpenOptions::new().write(true).open(temp)?;
+                    #[cfg(not(windows))]
+                    let file = fs::File::open(temp)?;
+                    file.sync_all()?;
+                }
+                Ok(())
+            };
+            let result = finalize();
             #[cfg(windows)]
             if copied.permissions().readonly() {
                 fs::set_permissions(temp, copied.permissions())?;
             }
+            result?;
         }
         Ok(())
     }
@@ -429,6 +456,23 @@ pub(crate) fn copy_additive(
         for (job, temp) in batch.iter().zip(staged) {
             let publish = || -> io::Result<()> {
                 timed(&mut metrics.recheck, || job.recheck())?;
+                if job.flush_before_publish {
+                    // prepare() pinned the resolved parent before staging. Recheck it and the
+                    // leaf before using the staged path or replacing the destination.
+                    if job.parent().canonicalize()? != job.parent() {
+                        return Err(io::Error::other(
+                            "公開前に保存先の親フォルダが変わりました。",
+                        ));
+                    }
+                    match job.destination.symlink_metadata() {
+                        Ok(m) if m.is_file() && !crate::sync::is_link(&m) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                        _ => {
+                            return Err(io::Error::other("保存先が通常のファイルではありません。"))
+                        }
+                    }
+                }
                 if let Some(catalog) = catalog {
                     timed(&mut metrics.catalog, || {
                         catalog.before_file_in_resolved_parent(&job.destination)

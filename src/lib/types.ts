@@ -148,6 +148,7 @@ export interface BackupResult {
     localRepo?: LocalRepo;
     updatedRepo?: MatchedRepo;
     updatedTarget?: CustomBackupTarget;
+    overlapsInvalidated?: boolean;
     success: boolean;
     skipped: boolean;
     cancelled?: boolean;

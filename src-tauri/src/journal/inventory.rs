@@ -297,6 +297,11 @@ impl Index {
             changed.extend(previous.into_keys().map(|name| path.join(name)));
             listing.children = children;
         }
+        // An event for an excluded sibling makes its parent dirty but leaves the
+        // selected inventory intact. Preserve the proof held by existing readers.
+        if changed.is_empty() {
+            return Ok((self, false));
+        }
         let previous = std::mem::replace(&mut self.disk.token, uuid::Uuid::new_v4().to_string());
         let delta = Some((previous, Arc::new(changed)));
         if !same_members {

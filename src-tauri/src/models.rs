@@ -366,6 +366,8 @@ pub struct BackupResult {
     pub updated_repo: Option<MatchedRepo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_target: Option<CustomBackupTarget>,
+    #[serde(default)]
+    pub overlaps_invalidated: bool,
     pub success: bool,
     pub skipped: bool,
     #[serde(default)]

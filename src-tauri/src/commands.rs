@@ -255,9 +255,13 @@ pub async fn match_repository_list(
             .as_deref()
             .unwrap_or(&config.custom_exclude_patterns);
         let inspect = check_local_files.unwrap_or(true);
-        let catalog = inspect
-            .then(|| crate::catalog::Catalog::for_status(Path::new(backup_dest.trim())))
-            .flatten();
+        let catalog = if inspect {
+            crate::catalog::Catalog::status(Path::new(backup_dest.trim()))
+        } else {
+            Ok(None)
+        };
+        let reading_failed = catalog.is_err();
+        let catalog = catalog.ok().flatten();
         let mut repos = match_with_catalog(
             &github_repos,
             &local_repos,
@@ -272,14 +276,20 @@ pub async fn match_repository_list(
         for repo in &mut repos {
             apply_repo_policy(&config, repo);
             if !repo.needs_backup && online {
-                let needed = repo_files_need_backup(
-                    repo,
-                    destination,
-                    backup_state.get(&repo.id),
-                    excludes,
-                    inspect,
-                    catalog.as_ref(),
-                );
+                let needed = (reading_failed && repo.local_path.is_some())
+                    || repo_files_need_backup(
+                        repo,
+                        destination,
+                        backup_state.get(&repo.id),
+                        inspect,
+                        BackupOptions {
+                            excludes,
+                            catalog: catalog.as_ref(),
+                            journal: crate::journal::active(),
+                            compare_contents: config.compare_file_contents,
+                            validate_sync: None,
+                        },
+                    );
                 repo.set_needs_backup(needed);
             }
         }
@@ -371,6 +381,15 @@ pub async fn backup_targets(
             ));
         }
         let confirm = |preview| confirm_sync(&app_handle, preview);
+        let validate_sync = |base: &Path, destination: &Path, id: Option<&str>| {
+            check_exclusive_sync_destination(
+                base,
+                destination,
+                id,
+                &config.custom_targets,
+                &backup_dest,
+            )
+        };
         let mut progress = BackupProgressPayload {
             total_repos: repos.len() + targets.len(),
             ..Default::default()
@@ -381,11 +400,20 @@ pub async fn backup_targets(
             Some(global.unwrap().canonicalize().map_err(|e| e.to_string())?)
         } else {
             global.and_then(|p| p.canonicalize().ok()).filter(|root| {
-                targets
-                    .iter()
-                    .flat_map(|target| custom_output_paths(target, &backup_dest))
-                    .filter_map(|path| resolved_path(&path).ok())
-                    .any(|path| path.starts_with(root) || root.starts_with(path))
+                targets.iter().any(|target| {
+                    // Outputs in a common directory share its lock. Resolving the directory
+                    // first avoids probing every named output on an unchanged backup.
+                    resolve_custom_target_dest_root(target, &backup_dest)
+                        .and_then(|dir| resolved_path(&dir).ok())
+                        .is_some_and(|dir| {
+                            dir.starts_with(root) || (target.is_directory && root.starts_with(dir))
+                        })
+                        || (!target.is_directory
+                            && custom_output_paths(target, &backup_dest)
+                                .iter()
+                                .filter_map(|path| resolved_path(path).ok())
+                                .any(|path| path.starts_with(root) || root.starts_with(path)))
+                })
             })
         };
         let _destination = common
@@ -394,7 +422,7 @@ pub async fn backup_targets(
             .transpose()?;
         let catalog = common
             .as_deref()
-            .map(crate::catalog::Catalog::open)
+            .map(crate::catalog::Catalog::open_with_ledger)
             .transpose()
             .map_err(|e| e.to_string())?;
         if !repos.is_empty() {
@@ -441,65 +469,33 @@ pub async fn backup_targets(
                                 .and_then(recorded_folder)
                                 .map(str::to_owned);
                         }
-                        let validation = if updated.sync_deletions {
-                            let paths = output_paths(
-                                &updated,
-                                Path::new(&backup_dest),
-                                state.get(&repo.id),
-                            )
-                            .ok_or("同期先を特定できません。".to_string());
-                            paths.and_then(|(worktree, mirror)| {
-                                check_exclusive_sync_destination(
-                                    Path::new(&backup_dest),
-                                    if updated.local_path.is_some() {
-                                        &worktree
-                                    } else {
-                                        &mirror
+                        perform_backup_single_with_progress(
+                            &updated,
+                            &backup_dest,
+                            BackupOptions {
+                                catalog: catalog.as_ref(),
+                                excludes,
+                                journal: crate::journal::active(),
+                                compare_contents: config.compare_file_contents,
+                                validate_sync: Some(&validate_sync),
+                            },
+                            config.github_token.as_deref(),
+                            &mut state,
+                            &confirm,
+                            |step, checked, skipped, copied, bytes| {
+                                let _ = app_handle.emit(
+                                    "backup-progress",
+                                    BackupProgressPayload {
+                                        step: step.to_owned(),
+                                        files_checked: progress.files_checked + checked,
+                                        files_skipped: progress.files_skipped + skipped,
+                                        files_copied: progress.files_copied + copied,
+                                        bytes_transferred: progress.bytes_transferred + bytes,
+                                        ..progress.clone()
                                     },
-                                    None,
-                                    &config.custom_targets,
-                                    &backup_dest,
-                                )
-                            })
-                        } else {
-                            Ok(())
-                        };
-                        if let Err(message) = validation {
-                            BackupResult {
-                                repo_name: repo.name.clone(),
-                                target_type: "GitRepo".into(),
-                                timestamp: chrono::Local::now().to_rfc3339(),
-                                message,
-                                ..Default::default()
-                            }
-                        } else {
-                            perform_backup_single_with_progress(
-                                &updated,
-                                &backup_dest,
-                                BackupOptions {
-                                    catalog: catalog.as_ref(),
-                                    excludes,
-                                    journal: crate::journal::active(),
-                                    compare_contents: config.compare_file_contents,
-                                },
-                                config.github_token.as_deref(),
-                                &mut state,
-                                &confirm,
-                                |step, checked, skipped, copied, bytes| {
-                                    let _ = app_handle.emit(
-                                        "backup-progress",
-                                        BackupProgressPayload {
-                                            step: step.to_owned(),
-                                            files_checked: progress.files_checked + checked,
-                                            files_skipped: progress.files_skipped + skipped,
-                                            files_copied: progress.files_copied + copied,
-                                            bytes_transferred: progress.bytes_transferred + bytes,
-                                            ..progress.clone()
-                                        },
-                                    );
-                                },
-                            )
-                        }
+                                );
+                            },
+                        )
                     }
                 };
                 if res.success && !res.skipped {
@@ -557,61 +553,31 @@ pub async fn backup_targets(
             progress.current_index += 1;
             progress.current_repo.clone_from(&target.name);
             progress.current_id.clone_from(&target.id);
-            let validation = if target.is_directory && target.sync_deletions {
-                let base = target
-                    .custom_destination
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .unwrap_or(backup_dest.trim());
-                resolve_custom_target_dest_root(target, &backup_dest)
-                    .ok_or("同期先を特定できません。".to_string())
-                    .and_then(|path| {
-                        check_exclusive_sync_destination(
-                            Path::new(base),
-                            &path,
-                            Some(&target.id),
-                            &config.custom_targets,
-                            &backup_dest,
-                        )
-                    })
-            } else {
-                Ok(())
-            };
-            let mut res = if let Err(message) = validation {
-                BackupResult {
-                    repo_name: target.name.clone(),
-                    target_type: "CustomTarget".into(),
-                    timestamp: chrono::Local::now().to_rfc3339(),
-                    message,
-                    ..Default::default()
-                }
-            } else {
-                backup_custom_target(
-                    target,
-                    &backup_dest,
-                    BackupOptions {
-                        catalog: catalog.as_ref(),
-                        excludes: &config.custom_exclude_patterns,
-                        journal: crate::journal::active(),
-                        compare_contents: config.compare_file_contents,
-                    },
-                    &confirm,
-                    |step, checked, skipped, copied, bytes| {
-                        let _ = app_handle.emit(
-                            "backup-progress",
-                            BackupProgressPayload {
-                                step: step.to_owned(),
-                                files_checked: progress.files_checked + checked,
-                                files_skipped: progress.files_skipped + skipped,
-                                files_copied: progress.files_copied + copied,
-                                bytes_transferred: progress.bytes_transferred + bytes,
-                                ..progress.clone()
-                            },
-                        );
-                    },
-                )
-            };
+            let mut res = backup_custom_target(
+                target,
+                &backup_dest,
+                BackupOptions {
+                    catalog: catalog.as_ref(),
+                    excludes: &config.custom_exclude_patterns,
+                    journal: crate::journal::active(),
+                    compare_contents: config.compare_file_contents,
+                    validate_sync: Some(&validate_sync),
+                },
+                &confirm,
+                |step, checked, skipped, copied, bytes| {
+                    let _ = app_handle.emit(
+                        "backup-progress",
+                        BackupProgressPayload {
+                            step: step.to_owned(),
+                            files_checked: progress.files_checked + checked,
+                            files_skipped: progress.files_skipped + skipped,
+                            files_copied: progress.files_copied + copied,
+                            bytes_transferred: progress.bytes_transferred + bytes,
+                            ..progress.clone()
+                        },
+                    );
+                },
+            );
             if !res.success && !res.cancelled {
                 target.needs_backup = true;
                 target.last_status = Some("Failed".into());
@@ -638,6 +604,12 @@ pub async fn backup_targets(
                 &mut res,
             );
             finish_target(&app_handle, &mut progress, res, &mut results);
+        }
+        if let Some(last) = results.last_mut() {
+            last.overlaps_invalidated = catalog
+                .as_ref()
+                .and_then(|c| c.ledger())
+                .is_some_and(|ledger| ledger.overlaps_invalidated.get());
         }
         progress.is_finished = true;
         progress.step = if progress.failed_count > 0 {
@@ -890,20 +862,38 @@ pub async fn check_custom_targets_status(
     tauri::async_runtime::spawn_blocking(move || {
         let mut config = config::load_config(&app_handle)?;
         let global_excludes = &config.custom_exclude_patterns;
-        let catalog = crate::catalog::Catalog::for_status(Path::new(backup_dest.trim()));
+        let global = Path::new(backup_dest.trim());
+        let catalog = crate::catalog::Catalog::status(global);
+        let unavailable_root = catalog
+            .as_ref()
+            .err()
+            .map(|_| global.canonicalize().unwrap_or_else(|_| global.to_owned()));
+        let catalog = catalog.ok().flatten();
 
         for target in config.custom_targets.iter_mut().filter(|t| t.enabled) {
-            target.backup_path = resolve_custom_target_dest_root(target, &backup_dest)
+            let destination = resolve_custom_target_dest_root(target, &backup_dest);
+            let common_unavailable = unavailable_root.as_ref().is_some_and(|root| {
+                destination
+                    .as_deref()
+                    .and_then(|dest| resolved_path(dest).ok())
+                    .is_none_or(|path| path.starts_with(root))
+            });
+            target.needs_backup = common_unavailable
+                || custom_target_needs_backup(
+                    target,
+                    &backup_dest,
+                    BackupOptions {
+                        excludes: global_excludes,
+                        catalog: catalog.as_ref(),
+                        journal: crate::journal::active(),
+                        compare_contents: config.compare_file_contents,
+                        validate_sync: None,
+                    },
+                );
+            target.backup_path = destination
                 .map(|dest| target.backup_item_path(dest))
-                .filter(|path| path.exists())
+                .filter(|path| !target.needs_backup || path.exists())
                 .map(|path| path.to_string_lossy().into_owned());
-            target.needs_backup = custom_target_needs_backup(
-                target,
-                &backup_dest,
-                global_excludes,
-                crate::journal::active(),
-                catalog.as_ref(),
-            );
         }
         Ok(config.custom_targets)
     })

@@ -7,6 +7,8 @@ mod content_cache;
 mod copy_engine;
 pub mod github;
 mod journal;
+mod ledger;
+mod managed;
 pub mod matcher;
 pub mod models;
 mod repo_storage;

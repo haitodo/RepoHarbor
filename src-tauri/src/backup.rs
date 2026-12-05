@@ -1,6 +1,7 @@
 #[cfg(test)]
 use crate::copy_engine::copy_file_safely;
 use crate::copy_engine::{copy_additive, timed, CopyJob, CopyMetrics};
+use crate::managed::Payload;
 use crate::matcher::{local_changed, output_paths, outputs_exist};
 use crate::models::{
     BackupResult, BackupStateEntry, BackupStateMap, CustomBackupTarget, MatchedRepo,
@@ -20,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 use walkdir::WalkDir;
+
+mod source_inventory;
+pub(crate) use source_inventory::{custom_observation, repo_observation};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -75,12 +79,95 @@ impl<'a> ContentCheck<'a> {
     }
 }
 
+pub(crate) type ValidateSync<'a> = dyn Fn(&Path, &Path, Option<&str>) -> Result<(), String> + 'a;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BackupOptions<'a> {
     pub catalog: Option<&'a crate::catalog::Catalog>,
     pub journal: Option<&'a crate::journal::Cache>,
     pub excludes: &'a [String],
     pub compare_contents: bool,
+    pub validate_sync: Option<&'a ValidateSync<'a>>,
+}
+
+fn managed_catalog<'a>(
+    options: BackupOptions<'a>,
+    destination: &Path,
+    explicit_files: bool,
+) -> Option<(&'a crate::catalog::Catalog, &'a crate::ledger::Ledger)> {
+    let catalog = options.catalog?;
+    let ledger = catalog.ledger()?;
+    catalog
+        .manages_payload_root(destination, explicit_files)
+        .then_some((catalog, ledger))
+}
+
+fn repo_payload<'a>(
+    repo: &'a MatchedRepo,
+    source: &'a Path,
+    destination: &'a Path,
+    previous_scope: Option<&'a str>,
+    exclusions: &[String],
+) -> Result<Payload<'a>, String> {
+    let policy =
+        serde_json::to_string(&(source, exclusions, repo.sync_deletions, &repo.sync_revision))
+            .map_err(|e| e.to_string())?;
+    Ok(Payload {
+        id: format!("repo:{}", repo.id),
+        policy,
+        source,
+        destination,
+        explicit: None,
+        mirror: repo.sync_deletions,
+        previous_scope,
+        revision: repo.sync_revision.as_deref(),
+        name: &repo.name,
+    })
+}
+
+fn custom_payload<'a>(
+    target: &'a CustomBackupTarget,
+    destination: &'a Path,
+    exclusions: &[String],
+) -> Result<Payload<'a>, String> {
+    validate_target_settings(target)?;
+    let source = if target.is_directory {
+        Path::new(&target.path)
+    } else {
+        target
+            .source_files()
+            .next()
+            .ok_or("コピー元がありません。")?
+            .0
+    };
+    let explicit = (!target.is_directory).then(|| {
+        target
+            .source_files()
+            .map(|(path, name)| (PathBuf::from(name), path.to_owned()))
+            .collect()
+    });
+    let mirror = target.is_directory && target.sync_deletions;
+    let policy = serde_json::to_string(&(
+        source,
+        target.is_directory,
+        mirror,
+        exclusions,
+        &target.custom_excludes,
+        &target.source_paths,
+        &target.source_names,
+    ))
+    .map_err(|e| e.to_string())?;
+    Ok(Payload {
+        id: format!("custom:{}", target.id),
+        policy,
+        source,
+        destination,
+        explicit,
+        mirror,
+        previous_scope: target.sync_scope.as_deref(),
+        revision: None,
+        name: &target.name,
+    })
 }
 
 pub(crate) fn install_temp_file(temp: &Path, dest: &Path) -> io::Result<()> {
@@ -240,6 +327,11 @@ where
         if let Err(error) = sync::validate_destination(dest_path, &history_path) {
             return fail(error);
         }
+        if let Some(validate) = options.validate_sync.filter(|_| repo.sync_deletions) {
+            if let Err(error) = validate(dest_path, &history_path, None) {
+                return fail(error);
+            }
+        }
         None
     };
     let unchanged = local
@@ -349,13 +441,31 @@ where
         let local_path = Path::new(local_path_str);
         if local_path.exists() {
             // ローカルバックアップ用ディレクトリを作成
-            let new_folder = !repo.sync_deletions
+            let managed = managed_catalog(options, &repos_dir, false);
+            let validate_write = || {
+                options
+                    .validate_sync
+                    .filter(|_| repo.sync_deletions)
+                    .map_or(Ok(()), |validate| validate(dest_path, &repos_dir, None))
+            };
+            if managed.is_none() {
+                if let Err(error) = validate_write() {
+                    return fail(error);
+                }
+                if let Some(ledger) = options.catalog.and_then(|c| c.ledger()) {
+                    if let Err(error) = ledger.invalidate(&repos_dir) {
+                        return fail(error);
+                    }
+                }
+            }
+            let new_folder = managed.is_none()
+                && !repo.sync_deletions
                 && options.catalog.is_some_and(|c| {
                     fs::symlink_metadata(&repos_dir)
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                         && c.manages_folder(&repos_dir)
                 });
-            if !repo.sync_deletions && !new_folder {
+            if managed.is_none() && !repo.sync_deletions && !new_folder {
                 if let Err(error) = fs::create_dir_all(&repos_dir) {
                     return fail(format!("保存先を作成できません: {error}"));
                 }
@@ -380,7 +490,7 @@ where
             let dirty = local.as_ref().is_some_and(|l| l.is_dirty);
             let journal = options
                 .journal
-                .filter(|_| !verify_existing && !dirty)
+                .filter(|_| managed.is_none() && !verify_existing && !dirty)
                 .and_then(|cache| {
                     git_journal(
                         cache,
@@ -391,7 +501,47 @@ where
                         repo.sync_deletions,
                     )
                 });
-            let copy = if repo.sync_deletions || new_folder {
+            let copy = if let Some((catalog, ledger)) = managed {
+                repo_payload(
+                    repo,
+                    local_path,
+                    &repos_dir,
+                    previous_scope,
+                    custom_excludes,
+                )
+                .and_then(|payload| {
+                    payload.run(
+                        ledger,
+                        catalog,
+                        options.compare_contents,
+                        !unchanged,
+                        || {
+                            repo_observation(
+                                local_path,
+                                &repos_dir,
+                                custom_excludes,
+                                options.journal,
+                                dirty,
+                            )
+                        },
+                        confirm,
+                        &mut copy_metrics,
+                        validate_write,
+                        |_, stats| report_source(stats),
+                    )
+                })
+                .map(|outcome| {
+                    sync_changed = outcome.changed;
+                    if repo.sync_deletions || outcome.retired > 0 {
+                        result.message = sync_message(&outcome);
+                        result.retired_entries = outcome.retired;
+                    }
+                    if repo.sync_deletions {
+                        sync_scope = Some(outcome.scope);
+                    }
+                    outcome.stats
+                })
+            } else if repo.sync_deletions || new_folder {
                 let folder = FolderSync {
                     new_only: new_folder,
                     name: &repo.name,
@@ -614,7 +764,17 @@ where
         // backup_state の更新
         let entry = BackupStateEntry {
             head: local.as_ref().and_then(|l| l.head_sha.clone()),
-            last_backup: Some(timestamp.clone()),
+            last_backup: if local.is_some()
+                && !sync_changed
+                && result.source_files_copied == 0
+                && !result.bundle_created
+            {
+                previous
+                    .and_then(|entry| entry.last_backup.clone())
+                    .or_else(|| Some(timestamp.clone()))
+            } else {
+                Some(timestamp.clone())
+            },
             source: if repo.local_path.is_some() {
                 "Local".to_string()
             } else {
@@ -784,32 +944,33 @@ fn local_tree(
     patterns: &[Pattern],
     verify_dirty: bool,
 ) -> Result<Tree, String> {
+    local_tree_from_selection(src, dest, &git_source_list(src, patterns, verify_dirty)?)
+}
+
+fn local_tree_from_selection(
+    src: &Path,
+    dest: &Path,
+    files: &HashMap<PathBuf, bool>,
+) -> Result<Tree, String> {
     let mut tree = Tree::new();
-    visit_local_source_files(
-        src,
-        dest,
-        patterns,
-        verify_dirty,
-        false,
-        |_, meta, path, dirty| {
-            let relative = path.strip_prefix(dest).map_err(|e| e.to_string())?;
-            for parent in relative
-                .ancestors()
-                .skip(1)
-                .take_while(|p| !p.as_os_str().is_empty())
-            {
-                if tree.contains_key(parent) {
-                    break;
-                }
-                tree.insert(parent.to_owned(), Entry::Directory);
+    visit_git_selection(src, dest, files, false, |_, meta, path, dirty| {
+        let relative = path.strip_prefix(dest).map_err(|e| e.to_string())?;
+        for parent in relative
+            .ancestors()
+            .skip(1)
+            .take_while(|p| !p.as_os_str().is_empty())
+        {
+            if tree.contains_key(parent) {
+                break;
             }
-            tree.insert(
-                relative.to_owned(),
-                Entry::file(meta, dirty).map_err(|e| e.to_string())?,
-            );
-            Ok(false)
-        },
-    )?;
+            tree.insert(parent.to_owned(), Entry::Directory);
+        }
+        tree.insert(
+            relative.to_owned(),
+            Entry::file(meta, dirty).map_err(|e| e.to_string())?,
+        );
+        Ok(false)
+    })?;
     Ok(tree)
 }
 
@@ -828,10 +989,11 @@ pub(crate) fn repo_files_need_backup(
     repo: &MatchedRepo,
     destination: &Path,
     previous: Option<&BackupStateEntry>,
-    exclusions: &[String],
     inspect_files: bool,
-    catalog: Option<&crate::catalog::Catalog>,
+    options: BackupOptions<'_>,
 ) -> bool {
+    let exclusions = options.excludes;
+    let catalog = options.catalog;
     if repo.local_git_status.as_deref() == Some("Offline") {
         return false;
     }
@@ -850,6 +1012,25 @@ pub(crate) fn repo_files_need_backup(
         )
         .map_or(true, |scope| recorded_scope != Some(scope.as_str()));
     };
+    if inspect_files {
+        if let Some(catalog) = catalog.filter(|c| c.manages_folder(&worktree)) {
+            if check_separate_directories(source, &worktree).is_err() {
+                return true;
+            }
+            let dirty = repo.local_git_status.as_deref() != Some("Clean");
+            return repo_payload(repo, source, &worktree, recorded_scope, exclusions).map_or(
+                true,
+                |payload| {
+                    payload.needs_backup(
+                        catalog.ledger(),
+                        options.compare_contents,
+                        previous.is_none_or(|entry| entry.head != repo.head_sha),
+                        || repo_observation(source, &worktree, exclusions, options.journal, dirty),
+                    )
+                },
+            );
+        }
+    }
     if !repo.sync_deletions {
         return check_local_source_needs_backup(
             source,
@@ -857,6 +1038,7 @@ pub(crate) fn repo_files_need_backup(
             exclusions,
             (repo.local_git_status.as_deref() == Some("Clean")).then_some(recorded_scope.is_some()),
             catalog,
+            options.compare_contents,
         );
     }
     if sync::folder_scope(source, &worktree, repo.sync_revision.as_deref())
@@ -872,7 +1054,7 @@ pub(crate) fn repo_files_need_backup(
         .map(|p| Pattern::new(p))
         .collect::<Result<Vec<_>, _>>();
     patterns.map_or(true, |patterns| {
-        if repo.local_git_status.as_deref() == Some("Clean") {
+        if !options.compare_contents && repo.local_git_status.as_deref() == Some("Clean") {
             if let Some(needed) = git_journal_needs_backup(
                 source, &worktree, exclusions, &patterns, true, true, catalog,
             ) {
@@ -885,7 +1067,9 @@ pub(crate) fn repo_files_need_backup(
             &patterns,
             repo.local_git_status.as_deref() != Some("Clean"),
         )
-        .and_then(|tree| sync::has_changes(&tree, source, &worktree, catalog))
+        .and_then(|tree| {
+            sync::has_changes(&tree, source, &worktree, catalog, options.compare_contents)
+        })
         .unwrap_or(true)
     })
 }
@@ -896,6 +1080,7 @@ pub(crate) fn check_local_source_needs_backup(
     excludes: &[String],
     journal_mirror: Option<bool>,
     catalog: Option<&crate::catalog::Catalog>,
+    strict: bool,
 ) -> bool {
     let Ok(patterns) = excludes
         .iter()
@@ -907,7 +1092,7 @@ pub(crate) fn check_local_source_needs_backup(
     if check_separate_directories(src, dest).is_err() {
         return true;
     }
-    if let Some(needed) = journal_mirror.and_then(|mirror| {
+    if let Some(needed) = journal_mirror.filter(|_| !strict).and_then(|mirror| {
         git_journal_needs_backup(src, dest, excludes, &patterns, mirror, false, catalog)
     }) {
         return needed;
@@ -919,7 +1104,7 @@ pub(crate) fn check_local_source_needs_backup(
         journal_mirror.is_none(),
         true,
         |src, meta, dest, dirty| {
-            let check = if dirty {
+            let check = if dirty || strict {
                 ContentCheck::MatchingTimestamps
             } else {
                 ContentCheck::AmbiguousTimestamps
@@ -928,7 +1113,7 @@ pub(crate) fn check_local_source_needs_backup(
                 src,
                 meta,
                 dest,
-                check.managed(catalog, false),
+                check.managed(catalog, strict),
             ))
         },
     )
@@ -966,8 +1151,17 @@ fn visit_local_source_files(
     exclude_patterns: &[Pattern],
     verify_dirty: bool,
     validate_destination: bool,
-    mut visit: impl FnMut(&Path, &fs::Metadata, &Path, bool) -> Result<bool, String>,
+    visit: impl FnMut(&Path, &fs::Metadata, &Path, bool) -> Result<bool, String>,
 ) -> Result<bool, String> {
+    let files = git_source_list(src_dir, exclude_patterns, verify_dirty)?;
+    visit_git_selection(src_dir, dest_dir, &files, validate_destination, visit)
+}
+
+fn git_source_list(
+    src_dir: &Path,
+    exclude_patterns: &[Pattern],
+    verify_dirty: bool,
+) -> Result<HashMap<PathBuf, bool>, String> {
     let mut cmd = create_silent_command("git");
     cmd.current_dir(src_dir).args([
         "ls-files",
@@ -984,11 +1178,6 @@ fn visit_local_source_files(
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
-    let mut errors = Vec::new();
-    let root = validate_destination
-        .then(|| dest_dir.canonicalize().map_err(|e| e.to_string()))
-        .transpose()?;
-    let mut checked_dirs = HashSet::new();
     // Git can list the same path as both cached and modified.
     let mut files = HashMap::new();
     for record in output.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
@@ -997,16 +1186,12 @@ fn visit_local_source_files(
             .strip_prefix(b" ")
             .ok_or("git ls-files の出力形式が不正です。")?;
         let rel_path = crate::scanner::git_path(raw).ok_or("Git のファイル名を読み取れません。")?;
-        *files.entry(rel_path).or_insert(false) |= verify_dirty && matches!(tag, b'C' | b'?');
-    }
-    for (rel_path, dirty) in files {
-        if rel_path.is_absolute()
-            || rel_path
+        if rel_path.as_os_str().is_empty()
+            || !rel_path
                 .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
         {
-            errors.push(format!("invalid relative path: {}", rel_path.display()));
-            continue;
+            return Err(format!("invalid relative path: {}", rel_path.display()));
         }
         let rel_str = rel_path.to_string_lossy().replace('\\', "/");
 
@@ -1015,7 +1200,50 @@ fn visit_local_source_files(
         if is_excluded {
             continue;
         }
+        *files.entry(rel_path.to_owned()).or_insert(false) |=
+            verify_dirty && matches!(tag, b'C' | b'?');
+    }
+    if verify_dirty {
+        // ls-files --modified covers unstaged edits. A staged-only file is
+        // still dirty and needs a byte comparison even when its stamp matches.
+        let staged = create_silent_command("git")
+            .current_dir(src_dir)
+            .args([
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--",
+            ])
+            .output()
+            .map_err(|e| format!("git diff --cached: {e}"))?;
+        if !staged.status.success() {
+            return Err(String::from_utf8_lossy(&staged.stderr).trim().to_owned());
+        }
+        for raw in staged.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let path = crate::scanner::git_path(raw).ok_or("Git のファイル名を読み取れません。")?;
+            if let Some(dirty) = files.get_mut(path) {
+                *dirty = true;
+            }
+        }
+    }
+    Ok(files)
+}
 
+fn visit_git_selection(
+    src_dir: &Path,
+    dest_dir: &Path,
+    files: &HashMap<PathBuf, bool>,
+    validate_destination: bool,
+    mut visit: impl FnMut(&Path, &fs::Metadata, &Path, bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut errors = Vec::new();
+    let root = validate_destination
+        .then(|| dest_dir.canonicalize().map_err(|e| e.to_string()))
+        .transpose()?;
+    let mut checked_dirs = HashSet::new();
+    for (rel_path, &dirty) in files {
         let full_src = src_dir.join(rel_path);
         let full_dest = dest_dir.join(rel_path);
 
@@ -1057,6 +1285,14 @@ fn visit_local_source_files(
         }
     }
 
+    // Tracked files can legitimately be deleted. A disconnected worktree can
+    // make every metadata lookup fail with the same NotFound result.
+    if !fs::metadata(src_dir)
+        .map_err(|e| format!("{}: {e}", src_dir.display()))?
+        .is_dir()
+    {
+        return Err(format!("フォルダを読み込めません: {}", src_dir.display()));
+    }
     if errors.is_empty() {
         Ok(false)
     } else {
@@ -1151,10 +1387,20 @@ pub(crate) fn timestamps_need_copy(
     d: SystemTime,
     check: ContentCheck,
 ) -> bool {
+    compare_timestamps(src, s, dest, d, check).unwrap_or(true)
+}
+
+pub(crate) fn compare_timestamps(
+    src: &Path,
+    s: SystemTime,
+    dest: &Path,
+    d: SystemTime,
+    check: ContentCheck,
+) -> io::Result<bool> {
     let dest_nanos = FileTime::from_system_time(d).nanoseconds();
     if s == d {
         // Git の変更情報、引き継ぎ、秒単位の時刻では、メタデータの一致だけに頼らない。
-        return (matches!(
+        return Ok((matches!(
             check,
             ContentCheck::MatchingTimestamps
                 | ContentCheck::Managed {
@@ -1162,11 +1408,11 @@ pub(crate) fn timestamps_need_copy(
                     ..
                 }
         ) || dest_nanos == 0)
-            && !contents_match(src, dest, check).unwrap_or(false);
+            && !contents_match(src, dest, check)?);
     }
     let difference = s.duration_since(d).unwrap_or_else(|e| e.duration());
     if difference.as_secs() >= 2 {
-        return true;
+        return Ok(true);
     }
     // Subsecond digits bound how much rounding the destination could have applied.
     // For example, a time ending in .123 can be rounded to milliseconds at most.
@@ -1176,10 +1422,10 @@ pub(crate) fn timestamps_need_copy(
             tick_ns /= 10;
         }
         if difference >= std::time::Duration::from_nanos(u64::from(tick_ns)) {
-            return true;
+            return Ok(true);
         }
     }
-    !contents_match(src, dest, check).unwrap_or(false)
+    Ok(!contents_match(src, dest, check)?)
 }
 
 fn contents_match(src: &Path, dest: &Path, check: ContentCheck) -> io::Result<bool> {
@@ -1607,8 +1853,9 @@ fn valid_target_folder_names(target: &CustomBackupTarget) -> bool {
             .is_none_or(valid_file_name)
 }
 
-fn check_output_name(name: &str, names: &mut HashSet<String>) -> Result<(), String> {
-    if !valid_file_name(name) || !names.insert(name.to_lowercase()) {
+fn check_output_name(name: &str, names: &mut HashSet<PathBuf>) -> Result<(), String> {
+    if !valid_file_name(name) || !names.insert(crate::copy_engine::destination_key(Path::new(name)))
+    {
         return Err(format!("無効または重複している保存ファイル名: {name}"));
     }
     Ok(())
@@ -1750,6 +1997,16 @@ fn visit_custom_files(
     target: &CustomBackupTarget,
     dest_root: &Path,
     global_excludes: &[String],
+    visit: impl FnMut(&Path, &Path, &fs::Metadata) -> Result<bool, String>,
+) -> Result<bool, String> {
+    visit_custom_sources(target, dest_root, global_excludes, true, visit)
+}
+
+fn visit_custom_sources(
+    target: &CustomBackupTarget,
+    dest_root: &Path,
+    global_excludes: &[String],
+    validate_destination: bool,
     mut visit: impl FnMut(&Path, &Path, &fs::Metadata) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let src = Path::new(&target.path);
@@ -1763,15 +2020,19 @@ fn visit_custom_files(
                 return Err(format!("ファイルを読み込めません: {}", source.display()));
             }
             check_output_name(name, &mut names)?;
-            inputs.insert(source.canonicalize().map_err(|e| e.to_string())?);
+            if validate_destination {
+                inputs.insert(source.canonicalize().map_err(|e| e.to_string())?);
+            }
             pairs.push((source, dest_root.join(name), meta));
         }
-        for (_, dest, _) in &pairs {
-            if inputs.contains(&resolved_path(dest).map_err(|e| e.to_string())?) {
-                return Err(format!(
-                    "コピー元と保存先が重なっています: {}",
-                    dest.display()
-                ));
+        if validate_destination {
+            for (_, dest, _) in &pairs {
+                if inputs.contains(&resolved_path(dest).map_err(|e| e.to_string())?) {
+                    return Err(format!(
+                        "コピー元と保存先が重なっています: {}",
+                        dest.display()
+                    ));
+                }
             }
         }
         for (src, dest, meta) in pairs {
@@ -1785,7 +2046,9 @@ fn visit_custom_files(
     if !src.is_dir() {
         return Err(format!("フォルダを読み込めません: {}", src.display()));
     }
-    check_separate_directories(src, dest_root).map_err(|e| e.to_string())?;
+    if validate_destination {
+        check_separate_directories(src, dest_root).map_err(|e| e.to_string())?;
+    }
     let patterns = global_excludes
         .iter()
         .chain(&target.custom_excludes)
@@ -1809,12 +2072,15 @@ fn visit_custom_files(
         } else {
             match fs::metadata(path) {
                 Ok(meta) if meta.is_file() => meta,
-                _ => continue,
+                Ok(_) => continue,
+                Err(_) if validate_destination => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
             }
         };
         let dest = dest_root.join(rel);
         // FolderSync validates the entire destination separately from its source inventory.
-        if dir
+        if validate_destination
+            && dir
             && !target.sync_deletions
             && fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink())
         {
@@ -1854,25 +2120,40 @@ fn custom_tree(
     dest: &Path,
     excludes: &[String],
 ) -> Result<Tree, String> {
+    custom_source_tree(target, dest, excludes, true)
+}
+
+fn custom_source_tree(
+    target: &CustomBackupTarget,
+    dest: &Path,
+    excludes: &[String],
+    validate_destination: bool,
+) -> Result<Tree, String> {
     let mut tree = Tree::new();
-    visit_custom_files(target, dest, excludes, |source, path, meta| {
-        let relative = path.strip_prefix(dest).map_err(|e| e.to_string())?;
-        if !relative.as_os_str().is_empty() {
-            let entry = if meta.is_dir() {
-                if sync::is_link(meta) {
-                    return Err(format!(
-                        "コピー元のフォルダがリンクです: {}",
-                        source.display()
-                    ));
-                }
-                Entry::Directory
-            } else {
-                Entry::file(meta, false).map_err(|e| e.to_string())?
-            };
-            tree.insert(relative.to_owned(), entry);
-        }
-        Ok(false)
-    })?;
+    visit_custom_sources(
+        target,
+        dest,
+        excludes,
+        validate_destination,
+        |source, path, meta| {
+            let relative = path.strip_prefix(dest).map_err(|e| e.to_string())?;
+            if !relative.as_os_str().is_empty() {
+                let entry = if meta.is_dir() {
+                    if sync::is_link(meta) {
+                        return Err(format!(
+                            "コピー元のフォルダがリンクです: {}",
+                            source.display()
+                        ));
+                    }
+                    Entry::Directory
+                } else {
+                    Entry::file(meta, false).map_err(|e| e.to_string())?
+                };
+                tree.insert(relative.to_owned(), entry);
+            }
+            Ok(false)
+        },
+    )?;
     Ok(tree)
 }
 
@@ -1905,14 +2186,16 @@ fn journal_matching_files(
     for (path, entry) in source.iter() {
         let saved = disk.get(path);
         if !(saved == Some(entry) && pair.verified_entry(path))
-            && entry.needs_copy(
-                saved,
-                &src.join(path),
-                &dest.join(path),
-                pair.verify(path),
-                false,
-                catalog,
-            )
+            && entry
+                .needs_copy(
+                    saved,
+                    &src.join(path),
+                    &dest.join(path),
+                    pair.verify(path),
+                    false,
+                    catalog,
+                )
+                .ok()?
         {
             return None;
         }
@@ -1959,7 +2242,10 @@ fn copy_journal_additions(
             } else {
                 let src = source.join(path);
                 let dest = destination.join(path);
-                if entry.needs_copy(saved, &src, &dest, true, false, catalog) {
+                if entry
+                    .needs_copy(saved, &src, &dest, true, false, catalog)
+                    .map_err(|e| format!("{}: {e}", dest.display()))?
+                {
                     jobs.push(CopyJob::new(src, dest, *size, *modified));
                 } else {
                     stats.skipped += 1;
@@ -2024,14 +2310,67 @@ where
             return result;
         }
     }
-    if target.is_directory && options.journal.is_some() && !options.compare_contents {
+    let managed = managed_catalog(options, &dest_root, !target.is_directory);
+    if let Some(catalog) = options.catalog.filter(|_| managed.is_none()) {
+        let check = catalog
+            .check_output(&dest_root, target.is_directory)
+            .and_then(|()| {
+                if target.is_directory {
+                    return Ok(());
+                }
+                target
+                    .source_files()
+                    .try_for_each(|(_, name)| catalog.check_output(&dest_root.join(name), false))
+            });
+        if let Err(error) = check {
+            result.message = error.to_string();
+            return result;
+        }
+    }
+    let validate_write = || {
+        options
+            .validate_sync
+            .filter(|_| target.is_directory && target.sync_deletions)
+            .map_or(Ok(()), |validate| {
+                validate(Path::new(base), &dest_root, Some(&target.id))
+            })
+    };
+    if managed.is_none() {
+        if let Err(error) = validate_write() {
+            result.message = error;
+            return result;
+        }
+        if let Some(ledger) = options.catalog.and_then(|c| c.ledger()) {
+            let invalidated = if target.is_directory {
+                ledger.invalidate(&dest_root)
+            } else {
+                validate_target_settings(target).and_then(|_| {
+                    target
+                        .source_files()
+                        .try_for_each(|(_, name)| ledger.invalidate(&dest_root.join(name)))
+                })
+            };
+            if let Err(error) = invalidated {
+                result.message = error;
+                return result;
+            }
+        }
+    }
+    if managed.is_none()
+        && target.is_directory
+        && options.journal.is_some()
+        && !options.compare_contents
+    {
         on_step("NTFS変更ジャーナルを確認中...", 0, 0, 0, 0);
     }
-    let journal = custom_journal(target, &dest_root, options);
+    let journal = managed
+        .is_none()
+        .then(|| custom_journal(target, &dest_root, options))
+        .flatten();
     let journal_unchanged = journal.as_ref().and_then(|p| p.unchanged()).is_some();
     let mut created_directory = false;
     let mut copy_metrics = CopyMetrics::default();
-    let folder_with_catalog = target.is_directory && options.catalog.is_some();
+    let folder_with_catalog = managed.is_none() && target.is_directory && options.catalog.is_some();
     let missing = folder_with_catalog
         && !journal_unchanged
         && !target.sync_deletions
@@ -2044,7 +2383,50 @@ where
             .catalog
             .is_some_and(|c| c.manages_folder(&dest_root));
     let new_folder = common_folder && missing;
-    let outcome = if target.is_directory && (target.sync_deletions || new_folder) {
+    let outcome = if let Some((catalog, ledger)) = managed {
+        custom_payload(target, &dest_root, options.excludes)
+            .and_then(|payload| {
+                payload.run(
+                    ledger,
+                    catalog,
+                    options.compare_contents,
+                    false,
+                    || custom_observation(target, &dest_root, options.excludes, options.journal),
+                    confirm,
+                    &mut copy_metrics,
+                    validate_write,
+                    |step, stats| {
+                        on_step(
+                            step,
+                            stats.checked,
+                            stats.skipped,
+                            stats.copied,
+                            stats.bytes,
+                        );
+                        result.files_checked = stats.checked;
+                        result.files_skipped = stats.skipped;
+                        result.source_files_copied = stats.copied;
+                        result.bytes_transferred = stats.bytes;
+                    },
+                )
+            })
+            .map(|outcome| {
+                result.files_checked = outcome.stats.checked;
+                result.files_skipped = outcome.stats.skipped;
+                result.source_files_copied = outcome.stats.copied;
+                result.bytes_transferred = outcome.stats.bytes;
+                created_directory = outcome.changed;
+                if (target.is_directory && target.sync_deletions) || outcome.retired > 0 {
+                    result.message = sync_message(&outcome);
+                    result.retired_entries = outcome.retired;
+                }
+                if target.is_directory && target.sync_deletions {
+                    target.sync_scope = Some(outcome.scope);
+                } else {
+                    target.sync_scope = None;
+                }
+            })
+    } else if target.is_directory && (target.sync_deletions || new_folder) {
         if !journal_unchanged {
             on_step("ファイル一覧を取得中...", 0, 0, 0, 0);
         }
@@ -2306,39 +2688,43 @@ pub fn check_custom_target_needs_backup(
     backup_dest: &str,
     global_excludes: &[String],
 ) -> bool {
-    let catalog = crate::catalog::Catalog::for_status(Path::new(backup_dest.trim()));
+    let Ok(catalog) = crate::catalog::Catalog::status(Path::new(backup_dest.trim())) else {
+        return true;
+    };
     custom_target_needs_backup(
         target,
         backup_dest,
-        global_excludes,
-        crate::journal::active(),
-        catalog.as_ref(),
+        BackupOptions {
+            excludes: global_excludes,
+            journal: crate::journal::active(),
+            catalog: catalog.as_ref(),
+            compare_contents: false,
+            validate_sync: None,
+        },
     )
 }
 
 pub(crate) fn custom_target_needs_backup(
     target: &CustomBackupTarget,
     backup_dest: &str,
-    global_excludes: &[String],
-    cache: Option<&crate::journal::Cache>,
-    catalog: Option<&crate::catalog::Catalog>,
+    options: BackupOptions<'_>,
 ) -> bool {
+    let global_excludes = options.excludes;
+    let catalog = options.catalog;
     let Some(dest) = resolve_custom_target_dest_root(target, backup_dest) else {
         return true;
     };
     if target.is_directory && check_separate_directories(Path::new(&target.path), &dest).is_err() {
         return true;
     }
-    if let Some(pair) = custom_journal(
-        target,
-        &dest,
-        BackupOptions {
-            excludes: global_excludes,
-            journal: cache,
-            compare_contents: false,
-            catalog: None,
-        },
-    ) {
+    if let Some(catalog) = catalog.filter(|c| c.manages_payload_root(&dest, !target.is_directory)) {
+        return custom_payload(target, &dest, global_excludes).map_or(true, |payload| {
+            payload.needs_backup(catalog.ledger(), options.compare_contents, false, || {
+                custom_observation(target, &dest, global_excludes, options.journal)
+            })
+        });
+    }
+    if let Some(pair) = custom_journal(target, &dest, options) {
         if pair.previously_verified() {
             let source = Path::new(&target.path);
             if target.sync_deletions
@@ -2363,11 +2749,18 @@ pub(crate) fn custom_target_needs_backup(
         return sync::folder_scope(source, &dest, None).map_or(true, |scope| {
             target.sync_scope.as_deref() != Some(scope.as_str())
                 || custom_tree(target, &dest, global_excludes)
-                    .and_then(|tree| sync::has_changes(&tree, source, &dest, catalog))
+                    .and_then(|tree| {
+                        sync::has_changes(&tree, source, &dest, catalog, options.compare_contents)
+                    })
                     .unwrap_or(true)
         });
     }
     let mut listing = DestinationFiles::default();
+    let check = if options.compare_contents {
+        ContentCheck::MatchingTimestamps
+    } else {
+        ContentCheck::AmbiguousTimestamps
+    };
     visit_custom_files(target, &dest, global_excludes, |src, dest, meta| {
         Ok(if meta.is_dir() {
             !dest.is_dir()
@@ -2376,7 +2769,7 @@ pub(crate) fn custom_target_needs_backup(
                 src,
                 meta,
                 dest,
-                ContentCheck::AmbiguousTimestamps.managed(catalog, false),
+                check.managed(catalog, options.compare_contents),
                 target.is_directory,
             )
         })
@@ -2391,9 +2784,11 @@ mod tests {
     use std::io::Write;
     #[cfg(windows)]
     mod content_cache;
+    mod ledger;
     mod managed;
     #[cfg(windows)]
     mod ntfs;
+    mod source_inventory;
     mod timing;
 
     #[test]
@@ -2743,6 +3138,7 @@ mod tests {
                     compare_contents,
                     journal: None,
                     catalog: None,
+                    validate_sync: None,
                 },
                 &|_| Ok(()),
                 |_, n, _, _, _| checked = n,
@@ -3419,9 +3815,8 @@ mod tests {
             &preserve,
             &dest,
             state.get(&preserve.id),
-            &[],
             true,
-            None,
+            BackupOptions::default(),
         ));
         let synced = current(&state);
         assert!(synced.remote_url.is_none());
@@ -3430,9 +3825,8 @@ mod tests {
             &synced,
             &dest,
             state.get(&synced.id),
-            &[],
             true,
-            None,
+            BackupOptions::default(),
         ));
         let synced = perform_backup_single_with_progress(
             &synced,
@@ -3715,9 +4109,8 @@ mod tests {
             &repo,
             &destination,
             state.get(&repo.id),
-            &[],
             true,
-            None,
+            BackupOptions::default(),
         ));
 
         let recovery = fs::read_dir(sync::retirement_parent(&mirror).unwrap())

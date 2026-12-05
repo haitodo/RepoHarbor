@@ -62,9 +62,25 @@ pub struct Cache {
 
 pub struct View {
     pub tree: Arc<Tree>,
-    token: String,
+    pub(crate) token: String,
     // Relative entries changed since the preceding version, including all hard links.
-    delta: Option<(String, Arc<HashSet<PathBuf>>)>,
+    pub(crate) delta: Option<(String, Arc<HashSet<PathBuf>>)>,
+}
+
+pub(crate) enum SourceIndex {
+    Verified(View),
+    Unavailable,
+    // The volume has a journal but the scan could not prove a stable snapshot.
+    Uncertain,
+}
+
+#[cfg(windows)]
+fn cache_key(path: &Path, kind: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(path.as_os_str().as_encoded_bytes());
+    h.update([0]);
+    h.update(kind);
+    format!("{:x}", h.finalize())
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -220,6 +236,51 @@ impl Cache {
         }
     }
 
+    pub(crate) fn source(
+        &self,
+        root: &Path,
+        kind: &str,
+        policy: &str,
+        git_dirs: bool,
+        include: impl Fn(&Path, bool) -> bool,
+    ) -> SourceIndex {
+        #[cfg(not(windows))]
+        {
+            let _ = (root, kind, policy, git_dirs, include);
+            SourceIndex::Unavailable
+        }
+        #[cfg(windows)]
+        {
+            let Ok(path) = root.canonicalize() else {
+                return SourceIndex::Unavailable;
+            };
+            let Ok(cache) = crate::backup::resolved_path(&self.dir) else {
+                return SourceIndex::Unavailable;
+            };
+            let includes_cache = cache.strip_prefix(&path).is_ok_and(|relative| {
+                relative
+                    .ancestors()
+                    .take_while(|p| !p.as_os_str().is_empty())
+                    .all(|p| include(p, true))
+            });
+            if path.starts_with(&cache) || includes_cache {
+                return SourceIndex::Unavailable;
+            }
+            match self.observe(
+                root,
+                &cache_key(&path, kind),
+                policy,
+                git_dirs,
+                ntfs::FileAccess::CheckWriters,
+                &include,
+            ) {
+                Some(view) => SourceIndex::Verified(view),
+                None if ntfs::Volume::open(root).is_ok() => SourceIndex::Uncertain,
+                None => SourceIndex::Unavailable,
+            }
+        }
+    }
+
     pub fn pair(
         &self,
         source: &Path,
@@ -244,14 +305,7 @@ impl Cache {
                     return None;
                 }
             }
-            let key = |path: &Path, policy: &str| {
-                let mut h = Sha256::new();
-                h.update(path.as_os_str().as_encoded_bytes());
-                h.update([0]);
-                h.update(policy);
-                format!("{:x}", h.finalize())
-            };
-            let sk = key(
+            let sk = cache_key(
                 &source_path,
                 if git_dirs {
                     "git-source"
@@ -259,7 +313,7 @@ impl Cache {
                     "folder-source"
                 },
             );
-            let dk = key(&dest_path, "destination");
+            let dk = cache_key(&dest_path, "destination");
             let record = self.dir.join(format!("pair-{sk}-{dk}-{mirror}.json"));
             let prior: Option<Version> = std::fs::read(&record)
                 .ok()

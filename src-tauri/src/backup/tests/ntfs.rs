@@ -159,7 +159,14 @@ fn ntfs_tracks_both_sides_through_folder_backup() {
             result
         };
         let needed = |target: &CustomBackupTarget| {
-            custom_target_needs_backup(target, base, &[], Some(&cache), None)
+            custom_target_needs_backup(
+                target,
+                base,
+                BackupOptions {
+                    journal: Some(&cache),
+                    ..Default::default()
+                },
+            )
         };
 
         assert_eq!(run(&mut target, false).source_files_copied, 1);

@@ -330,6 +330,7 @@ pub(crate) fn match_with_catalog(
                         excludes,
                         (!local.is_dirty).then_some(state.is_some_and(|s| s.sync_scope.is_some())),
                         catalog,
+                        false,
                     );
                 }
             }
