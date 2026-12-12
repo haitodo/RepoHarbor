@@ -128,7 +128,21 @@ fn check_exclusive_sync_destination(
         );
     }
     for other in others {
-        let other = resolved_path(&other).map_err(|e| e.to_string())?;
+        let other = match resolved_path(&other) {
+            Ok(path) => path,
+            // Registered outputs on disconnected drives cannot overlap the mounted
+            // destination. Keep checking disabled entries on any accessible drive.
+            #[cfg(windows)]
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && other.ancestors().last().is_some_and(|drive| {
+                        drive.is_absolute() && matches!(drive.try_exists(), Ok(false))
+                    }) =>
+            {
+                continue
+            }
+            Err(error) => return Err(format!("{}: {error}", other.display())),
+        };
         if other.starts_with(&root)
             || root.starts_with(&other)
             || other.starts_with(&retired)
@@ -881,10 +895,9 @@ pub async fn backup_custom_targets_batch(
 pub async fn check_custom_targets_status(
     app_handle: tauri::AppHandle,
     backup_dest: String,
-) -> Result<Vec<CustomBackupTarget>, String> {
+) -> Result<Option<Vec<CustomBackupTarget>>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut config = config::load_config(&app_handle)?;
-        let global_excludes = &config.custom_exclude_patterns;
+        let config = config::load_config(&app_handle)?;
         let global = Path::new(backup_dest.trim());
         let catalog = crate::catalog::Catalog::status(global);
         let unavailable_root = catalog
@@ -893,39 +906,115 @@ pub async fn check_custom_targets_status(
             .map(|_| global.canonicalize().unwrap_or_else(|_| global.to_owned()));
         let catalog = catalog.ok().flatten();
 
-        for target in config.custom_targets.iter_mut().filter(|t| t.enabled) {
-            if crate::catalog::check_status(catalog.as_ref()).is_err() {
-                break;
-            }
-            let destination = resolve_custom_target_dest_root(target, &backup_dest);
-            let common_unavailable = unavailable_root.as_ref().is_some_and(|root| {
-                destination
-                    .as_deref()
-                    .and_then(|dest| resolved_path(dest).ok())
-                    .is_none_or(|path| path.starts_with(root))
-            });
-            target.needs_backup = common_unavailable
-                || custom_target_needs_backup(
-                    target,
-                    &backup_dest,
-                    BackupOptions {
-                        excludes: global_excludes,
-                        catalog: catalog.as_ref(),
-                        journal: crate::journal::active(),
-                        compare_contents: config.compare_file_contents,
-                        validate_sync: None,
-                    },
-                );
-            if crate::catalog::check_status(catalog.as_ref()).is_err() {
-                break;
-            }
-            target.backup_path = destination
-                .map(|dest| target.backup_item_path(dest))
-                .filter(|path| !target.needs_backup || path.exists())
-                .map(|path| path.to_string_lossy().into_owned());
-        }
-        Ok(config.custom_targets)
+        Ok(inspect_custom_targets(
+            config,
+            &backup_dest,
+            catalog.as_ref(),
+            unavailable_root.as_deref(),
+        ))
     })
     .await
     .map_err(|e| format!("カスタムターゲット状態確認中にエラーが発生しました: {}", e))?
+}
+
+// None means the writer preempted this scan. Never publish a mixture of inspected
+// rows and the older snapshots loaded from config.json.
+fn inspect_custom_targets(
+    mut config: AppConfig,
+    backup_dest: &str,
+    catalog: Option<&crate::catalog::Catalog>,
+    unavailable_root: Option<&Path>,
+) -> Option<Vec<CustomBackupTarget>> {
+    for target in config.custom_targets.iter_mut().filter(|t| t.enabled) {
+        crate::catalog::check_status(catalog).ok()?;
+        let destination = resolve_custom_target_dest_root(target, backup_dest);
+        let common_unavailable = unavailable_root.is_some_and(|root| {
+            destination
+                .as_deref()
+                .and_then(|dest| resolved_path(dest).ok())
+                .is_none_or(|path| path.starts_with(root))
+        });
+        target.needs_backup = common_unavailable
+            || custom_target_needs_backup(
+                target,
+                backup_dest,
+                BackupOptions {
+                    excludes: &config.custom_exclude_patterns,
+                    catalog,
+                    journal: crate::journal::active(),
+                    compare_contents: config.compare_file_contents,
+                    validate_sync: None,
+                },
+            );
+        crate::catalog::check_status(catalog).ok()?;
+        target.backup_path = destination
+            .map(|dest| target.backup_item_path(dest))
+            .filter(|path| !target.needs_backup || path.exists())
+            .map(|path| path.to_string_lossy().into_owned());
+    }
+    Some(config.custom_targets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(base: &Path) -> CustomBackupTarget {
+        serde_json::from_value(serde_json::json!({
+            "id": "other", "name": "docs", "path": base.join("source"),
+            "isDirectory": true, "customDestination": base
+        }))
+        .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sync_ignores_disconnected_drive_but_protects_disabled_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let destination = base.join("Repositories/docs");
+        let offline = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| PathBuf::from(format!("{}:\\", char::from(letter))))
+            .find(|root| matches!(root.try_exists(), Ok(false)))
+            .expect("test requires a free drive letter");
+        let mut target = folder(&offline.join("Backups"));
+        target.enabled = false;
+        let check = |other: &CustomBackupTarget| {
+            check_exclusive_sync_destination(
+                base,
+                &destination,
+                None,
+                std::slice::from_ref(other),
+                base.to_str().unwrap(),
+            )
+        };
+        check(&target).unwrap();
+        target.custom_destination = Some(base.join("Repositories").display().to_string());
+        assert!(check(&target).is_err());
+    }
+
+    #[test]
+    fn interrupted_status_never_returns_unchecked_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let mut config = AppConfig::default();
+        config.custom_targets.push(folder(base));
+        let catalog = crate::catalog::Catalog::status(base).unwrap().unwrap();
+        let root = base.to_owned();
+        let writer = std::thread::spawn(move || {
+            let _lock = lock_repository_destination(&root).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::catalog::check_status(Some(&catalog)).is_ok() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let dest = base.to_str().unwrap();
+        assert!(inspect_custom_targets(config.clone(), dest, Some(&catalog), None).is_none());
+        drop(catalog);
+        writer.join().unwrap();
+        let next = crate::catalog::Catalog::status(base).unwrap().unwrap();
+        assert!(inspect_custom_targets(config, dest, Some(&next), None).unwrap()[0].needs_backup);
+    }
 }

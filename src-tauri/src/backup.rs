@@ -2,7 +2,7 @@
 use crate::copy_engine::copy_file_safely;
 use crate::copy_engine::{copy_additive, timed, CopyJob, CopyMetrics};
 use crate::managed::Payload;
-use crate::matcher::{local_changed, output_paths, outputs_exist};
+use crate::matcher::{local_changed, output_paths};
 use crate::models::{
     BackupResult, BackupStateEntry, BackupStateMap, CustomBackupTarget, MatchedRepo,
 };
@@ -376,39 +376,6 @@ where
     } else {
         None
     };
-    if local.is_none()
-        && !repo.sync_deletions
-        && unchanged
-        && remote_scope.as_deref() == previous_scope
-        && outputs_exist(repo, dest_path, previous)
-    {
-        on_step("最新状態のためスキップ", 0, 0, 0, 0);
-        let result = BackupResult {
-            repo_name: repo.name.clone(),
-            success: true,
-            skipped: true,
-            message: "既に最新の状態です（変更がないためスキップされました）。".to_string(),
-            source_files_copied: 0,
-            bundle_created: false,
-            timestamp: timestamp.clone(),
-            target_type: "GitRepo".to_string(),
-            ..Default::default()
-        };
-
-        let log_file = logs_dir.join(format!("backup_{}.log", Local::now().format("%Y%m%d")));
-        let log_entry = format!(
-            "[{}] Repo: {}, Status: SKIPPED, Copied: 0 files, Bundle: false, Message: {}\n",
-            timestamp, repo.name, result.message
-        );
-        let _ = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_file)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, log_entry.as_bytes()));
-
-        return result;
-    }
-
     // Glob パターンのコンパイル
     let compiled_patterns = match custom_excludes
         .iter()
@@ -437,7 +404,7 @@ where
     let mut sync_changed = false;
     let mut mirror_current = false;
 
-    if let Some(ref local_path_str) = repo.local_path {
+    if let (Some(local_path_str), Some(current)) = (&repo.local_path, &local) {
         let local_path = Path::new(local_path_str);
         if local_path.exists() {
             // ローカルバックアップ用ディレクトリを作成
@@ -484,10 +451,13 @@ where
                 );
             };
             report_source(&CopyStats::default());
-            // A commit, checkout or index update can change bytes while preserving
-            // size and mtime. A repeated dirty snapshot can also hide another edit.
+            // The ledger tracks current and previously dirty paths individually.
+            // A different HEAD can also replace clean files with identical stamps.
+            let head_changed = previous.is_none_or(|entry| {
+                entry.worktree_version.is_none() || entry.head != current.head_sha
+            });
             let verify_existing = options.compare_contents || !unchanged;
-            let dirty = local.as_ref().is_some_and(|l| l.is_dirty);
+            let dirty = current.is_dirty;
             let journal = options
                 .journal
                 .filter(|_| managed.is_none() && !verify_existing && !dirty)
@@ -514,7 +484,7 @@ where
                         ledger,
                         catalog,
                         options.compare_contents,
-                        !unchanged,
+                        head_changed,
                         || {
                             repo_observation(
                                 local_path,
@@ -665,13 +635,12 @@ where
 
             let bundle_name = history_path.file_name().unwrap().to_string_lossy();
 
-            if !result.success && repo.sync_deletions {
-                // A declined or failed sync must not update the backup bundle.
-            } else if history_current {
+            // On copy failure the saved state still identifies the previous bundle.
+            if result.success && history_current {
                 if !no_refs {
                     bundle_rel_path = Some(format!("GitMirror/{bundle_name}"));
                 }
-            } else {
+            } else if result.success {
                 on_step(
                     "Git bundle 生成中...",
                     result.files_checked,
@@ -699,7 +668,8 @@ where
                 .push_str("指定されたローカルパスが存在しません。");
         }
     } else if let Some(ref remote_url) = repo.remote_url {
-        // ローカル無し: git clone --mirror または Git 参照の更新
+        // The GitHub list may predate a push. Always compare live refs on execution,
+        // even when deletion sync is off or the UI showed an up-to-date mirror.
         on_step("リモートミラー同期中...", 0, 0, 0, 0);
         match sync_remote_mirror(
             remote_url,
@@ -2799,6 +2769,7 @@ mod tests {
     use std::io::Write;
     #[cfg(windows)]
     mod content_cache;
+    mod git;
     mod ledger;
     mod managed;
     #[cfg(windows)]

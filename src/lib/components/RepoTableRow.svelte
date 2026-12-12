@@ -59,6 +59,7 @@
       case 'Untracked': return { text: '未追跡', class: 'badge-untracked' };
       case 'Modified & Untracked': return { text: '未コミット・未追跡', class: 'badge-modified' };
       case 'Offline': return { text: '非接続', class: 'badge-git-clean' };
+      case 'ScanError': return { text: 'スキャン失敗', class: 'badge-modified' };
       default: return { text: gitStatus, class: 'badge-git-clean' };
     }
   }

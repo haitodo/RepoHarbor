@@ -209,7 +209,7 @@ pub struct GitHubRepo {
 }
 
 /// ローカル探査で発見されたGitリポジトリの情報
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalRepo {
     pub name: String,
@@ -217,7 +217,7 @@ pub struct LocalRepo {
     pub remote_url: Option<String>,
     pub head_sha: Option<String>,
     pub current_branch: Option<String>,
-    pub git_status_summary: String, // "Clean", "Modified", "Untracked", etc.
+    pub git_status_summary: String, // "Clean", "Modified", "Untracked", "Offline", "ScanError", etc.
     pub has_untracked: bool,
     pub is_dirty: bool,
     pub last_modified: Option<String>,

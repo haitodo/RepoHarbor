@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
 
+pub(crate) const SCAN_ERROR: &str = "ScanError";
+
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
@@ -93,15 +95,22 @@ pub fn scan_local_repositories_with_cache(
 
         let mut it = walker;
         while let Some(entry_res) = it.next() {
-            if let Ok(entry) = entry_res {
-                if entry.file_type().is_dir() {
-                    // ディレクトリ直下に .git が存在するか確認
-                    if entry.path().join(".git").exists() {
-                        repo_dirs.push(entry.path().to_path_buf());
-                        // リポジトリ直下のサブディレクトリは再帰走査不要なのでスキップ
-                        it.skip_current_dir();
-                    }
+            let entry = match entry_res {
+                Ok(entry) if entry.file_type().is_dir() => entry,
+                Ok(_) => continue,
+                Err(error) => {
+                    let path = error.path().unwrap_or(root);
+                    inaccessible_roots.push(cache_path(&path.to_string_lossy()));
+                    continue;
                 }
+            };
+            match entry.path().join(".git").try_exists() {
+                Ok(true) => {
+                    repo_dirs.push(entry.path().to_path_buf());
+                    it.skip_current_dir();
+                }
+                Ok(false) => {}
+                Err(_) => inaccessible_roots.push(cache_path(&entry.path().to_string_lossy())),
             }
         }
     }
@@ -110,10 +119,34 @@ pub fn scan_local_repositories_with_cache(
     repo_dirs.sort();
     repo_dirs.dedup();
 
-    // Rayon による並列リポジトリ探査
+    // A Git error is not evidence that the repository was removed. Keep the
+    // previous identity for retry, and expose first-time failures as rows too.
+    let cached: std::collections::HashMap<_, _> = existing_cache
+        .iter()
+        .map(|repo| (cache_path(&repo.path), repo))
+        .collect();
     let mut repos: Vec<LocalRepo> = repo_dirs
         .into_par_iter()
-        .filter_map(|dir| inspect_git_repository(&dir))
+        .map(|dir| {
+            inspect_git_repository(&dir).unwrap_or_else(|| {
+                let path = dir.to_string_lossy().into_owned();
+                let mut row = cached
+                    .get(&cache_path(&path))
+                    .copied()
+                    .cloned()
+                    .unwrap_or_else(|| LocalRepo {
+                        name: dir
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        path,
+                        ..Default::default()
+                    });
+                row.git_status_summary = SCAN_ERROR.into();
+                row
+            })
+        })
         .collect();
 
     // アクセス不能（非接続）なスキャンルートに含まれる既存キャッシュを保持
@@ -127,9 +160,11 @@ pub fn scan_local_repositories_with_cache(
             && seen.insert(cached_path)
         {
             let mut preserved = cached.clone();
-            if !Path::new(&preserved.path).exists() {
-                preserved.git_status_summary = "Offline".to_string();
+            preserved.git_status_summary = match Path::new(&preserved.path).try_exists() {
+                Ok(false) => "Offline",
+                _ => SCAN_ERROR,
             }
+            .into();
             repos.push(preserved);
         }
     }
@@ -327,6 +362,50 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "offline-repo");
         assert_eq!(result[0].git_status_summary, "Offline");
+    }
+
+    #[test]
+    fn failed_inspection_stays_visible_and_recovers_on_next_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("demo");
+        std::fs::create_dir(&path).unwrap();
+        assert!(create_silent_command("git")
+            .current_dir(&path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let roots = [path.display().to_string()];
+        let cache = scan_local_repositories(&roots);
+        assert_eq!(cache[0].git_status_summary, "Clean");
+        let index = path.join(".git/index");
+        std::fs::write(&index, b"broken").unwrap();
+        let broken = scan_local_repositories_with_cache(&roots, &cache);
+        assert_eq!(broken.len(), 1);
+        assert_eq!(broken[0].git_status_summary, SCAN_ERROR);
+        assert_eq!(broken[0].refs_version, cache[0].refs_version);
+        assert_eq!(
+            scan_local_repositories(&roots)[0].git_status_summary,
+            SCAN_ERROR
+        );
+        let previous = crate::models::BackupStateEntry {
+            refs_version: cache[0].refs_version.clone(),
+            worktree_version: cache[0].worktree_version.clone(),
+            ..Default::default()
+        };
+        assert!(crate::matcher::local_changed(
+            &broken[0],
+            Some(&previous),
+            &[]
+        ));
+        std::fs::remove_file(index).unwrap();
+        let restored = scan_local_repositories_with_cache(&roots, &broken);
+        assert_eq!(restored[0].git_status_summary, "Clean");
+        assert!(!crate::matcher::local_changed(
+            &restored[0],
+            Some(&previous),
+            &[]
+        ));
     }
 
     #[test]

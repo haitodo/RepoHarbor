@@ -53,7 +53,8 @@ pub fn local_changed(
     excludes: &[String],
 ) -> bool {
     state.is_none_or(|s| {
-        local.worktree_version.is_none()
+        local.git_status_summary == crate::scanner::SCAN_ERROR
+            || local.worktree_version.is_none()
             || s.worktree_version != local.worktree_version
             || s.refs_version != local.refs_version
             || s.excludes != excludes
@@ -160,40 +161,15 @@ pub(crate) fn match_with_catalog(
         .map(|g| (format!("{}/{}", g.owner, g.name).to_lowercase(), g))
         .collect();
     let mut entries = Vec::with_capacity(local_repos.len() + github_repos.len());
-    let mut unique_names = HashMap::new();
-    for (key, gh) in &remotes {
-        unique_names
-            .entry(gh.name.to_lowercase())
-            .and_modify(|v| *v = None)
-            .or_insert(Some(key.clone()));
-    }
-    let mut local_names = HashMap::new();
-    let known_remotes: std::collections::HashSet<_> = local_repos
-        .iter()
-        .filter_map(|l| {
-            parse_owner_repo_from_url(l.remote_url.as_deref()?).map(|v| v.to_lowercase())
-        })
-        .collect();
-    for local in local_repos {
-        *local_names.entry(local.name.to_lowercase()).or_insert(0) += 1;
-    }
     for local in local_repos {
         let remote = local
             .remote_url
             .as_deref()
             .and_then(parse_owner_repo_from_url);
-        let key = remote.as_ref().map(|s| s.to_lowercase()).or_else(|| {
-            let name = local.name.to_lowercase();
-            if local.remote_url.is_some() || local_names[&name] != 1 {
-                return None;
-            }
-            unique_names
-                .get(&name)?
-                .as_ref()
-                .filter(|k| !known_remotes.contains(*k))
-                .cloned()
-        });
-        let gh = key.and_then(|key| remotes.remove(&key));
+        // A matching directory name alone must never suppress a GitHub mirror.
+        let gh = remote
+            .as_ref()
+            .and_then(|key| remotes.remove(&key.to_lowercase()));
         entries.push((Some(local), gh, remote));
     }
     entries.extend(
@@ -560,6 +536,22 @@ mod tests {
             worktree_version: Some("clean".into()),
             refs_version: Some("empty".into()),
         };
+        let mut unlinked = make_local("unrelated/demo");
+        unlinked.remote_url = None;
+        let separate = match_repositories(
+            &[make_remote("a")],
+            &[unlinked],
+            &BackupStateMap::new(),
+            None,
+        );
+        assert_eq!(separate.len(), 2);
+        assert!(separate
+            .iter()
+            .any(|r| r.source == SourceType::Local && r.remote_url.is_none()));
+        assert!(separate
+            .iter()
+            .any(|r| r.source == SourceType::GitHub && r.local_path.is_none()));
+
         let repos = match_repositories(
             &[make_remote("a"), make_remote("b")],
             &[make_local("first/demo"), make_local("second/demo")],

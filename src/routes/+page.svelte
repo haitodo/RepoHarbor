@@ -85,6 +85,11 @@
   let matchRequest = 0;
   let githubMatchPending = false;
   let statusRequest = 0;
+  let retryTargetStatus = false;
+  $: if (retryTargetStatus && !isBackingUp) {
+    retryTargetStatus = false;
+    void checkCustomTargetsStatus();
+  }
   let resultRevision = 0;
   const repoRevisions = new Map<string, number>();
   const targetRevisions = new Map<string, number>();
@@ -160,12 +165,21 @@
 
   async function checkCustomTargetsStatus() {
     const request = ++statusRequest;
+    if (isBackingUp) {
+      retryTargetStatus = true;
+      return false;
+    }
     const since = resultRevision;
     try {
-      const targets = await invoke<CustomBackupTarget[]>('check_custom_targets_status', {
+      const targets = await invoke<CustomBackupTarget[] | null>('check_custom_targets_status', {
         backupDest: config.backupDestination || ''
       });
       if (request !== statusRequest) return false;
+      if (targets === null || isBackingUp) {
+        // Restart after the backup releases its lock, including on failure or cancellation.
+        retryTargetStatus = true;
+        return false;
+      }
       customTargets = keepCompleted(targets, customTargets, targetRevisions, since, t => t.id);
       config = { ...config, customTargets };
       return true;
@@ -231,7 +245,10 @@
         isScanningLocal = false;
         await Promise.all([checkDriveConnected(), rematch(true), checkCustomTargetsStatus()]);
       }
-      if (announce) {
+      const scanErrors = localRepos.filter(r => r.gitStatusSummary === 'ScanError').length;
+      if (scanErrors) {
+        showToast(`Git の状態を確認できないリポジトリが ${scanErrors} 件あります。一覧の「スキャン失敗」を確認してください。`, 'error');
+      } else if (announce) {
         const offlineCount = localRepos.filter(r => r.gitStatusSummary === 'Offline').length;
         if (offlineCount > 0) {
           showToast(`${localRepos.length} 件を検出（非接続ドライブの ${offlineCount} 件のキャッシュを維持）。`, 'info');
@@ -572,9 +589,8 @@
       isCheckingBackup = false;
       if (githubMatchPending) void rematch();
     }
-    // Local sources are compared with the destination as they are backed up.
-    const targetRepos = matchedRepos.filter(r => r.needsBackup || (r.localPath
-      ? r.localGitStatus !== 'Offline' : r.syncDeletions));
+    // Both worktrees and remote mirrors must be rechecked at execution time.
+    const targetRepos = matchedRepos.filter(r => !r.localPath || r.localGitStatus !== 'Offline');
     const targetCustoms = customTargets.filter(t => t.enabled);
     const totalCount = targetRepos.length + targetCustoms.length;
 
